@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Generates assets/retypr.ico (blue disc with a white R, PNGs inside the ICO, 16-256 px) and assets/retypr-1024.png."""
+"""Generates assets/retypr.ico (squircle with a diagonal blue gradient and a white R, PNGs inside the ICO, 16-256 px) and assets/retypr-1024.png."""
 import struct, zlib, os
 
 GLYPH = ["1111.", "1...1", "1...1", "1111.", "1.1..", "1..1.", "1...1"]
-BLUE = (0x2E, 0x7D, 0xF6)
+BLUE_A = (0x5A, 0xA2, 0xFF)  # gradient top-left
+BLUE_B = (0x18, 0x54, 0xD0)  # gradient bottom-right
 SS = 4  # supersampling for anti-aliasing
 
 
@@ -26,18 +27,27 @@ def render(size, ss=SS):
         row = bytearray()
         for x in range(size):
             cover = glyph = 0
+            grad = 0.0
             for sy in range(ss):
                 for sx in range(ss):
                     u = (x * ss + sx + 0.5) / n
                     v = (y * ss + sy + 0.5) / n
-                    if (u - .5) ** 2 + (v - .5) ** 2 <= 0.49 ** 2:
+                    # squircle: rounded square, half-size 0.49, corner radius 0.22
+                    ax = abs(u - 0.5) - 0.27
+                    ay = abs(v - 0.5) - 0.27
+                    qx = max(ax, 0.0)
+                    qy = max(ay, 0.0)
+                    if qx * qx + qy * qy <= 0.22 ** 2:
                         cover += 1
+                        grad += min(max((u + v - 0.02) / 1.96, 0.0), 1.0)
                         if in_glyph(u, v):
                             glyph += 1
             a = round(255 * cover / (ss * ss))
             if cover:
                 g = glyph / cover
-                r_, g_, b_ = (round(BLUE[i] * (1 - g) + 255 * g) for i in range(3))
+                t = grad / cover
+                rgb = tuple(round(BLUE_A[i] + (BLUE_B[i] - BLUE_A[i]) * t) for i in range(3))
+                r_, g_, b_ = (round(rgb[i] * (1 - g) + 255 * g) for i in range(3))
             else:
                 r_ = g_ = b_ = 0
             row += bytes((r_, g_, b_, a))

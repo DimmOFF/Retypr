@@ -321,12 +321,12 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, glyph: &str, text: &str) -> egui:
     resp
 }
 
-/// Vector logo: blue disc with a pixel "R" (same as the tray icon, but crisp at any size).
+/// Vector logo: blue squircle with a pixel "R" (same as the tray icon, but crisp at any size).
 fn draw_logo(ui: &mut egui::Ui, size: f32) {
     const GLYPH: [&str; 7] = ["1111.", "1...1", "1...1", "1111.", "1.1..", "1..1.", "1...1"];
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let p = ui.painter();
-    p.circle_filled(rect.center(), size / 2.0, ACCENT);
+    p.rect_filled(rect, size * 0.22, ACCENT);
     let s = size * 0.62 / 7.0;
     let origin = rect.center() - vec2(5.0 * s / 2.0, 7.0 * s / 2.0);
     for (ry, line) in GLYPH.iter().enumerate() {
