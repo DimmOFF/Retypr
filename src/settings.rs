@@ -23,7 +23,7 @@ const GITHUB_URL: &str = "https://github.com/DimmOFF/Retypr";
 
 // ───────────────────────────── palette & style ─────────────────────────────
 
-const ACCENT: Color32 = Color32::from_rgb(46, 125, 246);
+const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
 const GOOD: Color32 = Color32::from_rgb(52, 168, 83);
 const WARN: Color32 = Color32::from_rgb(230, 150, 30);
 const BAD: Color32 = Color32::from_rgb(220, 70, 70);
@@ -36,26 +36,30 @@ struct Pal {
     stroke: Color32,
     chip: Color32,
     keycap: Color32,
+    /// Base text color; egui derives the weak/strong hierarchy from it.
+    text: Color32,
 }
 
 fn palette(dark: bool) -> Pal {
     if dark {
         Pal {
-            sidebar: Color32::from_rgb(22, 24, 28),
-            page: Color32::from_rgb(28, 30, 35),
-            card: Color32::from_rgb(37, 40, 46),
-            stroke: Color32::from_rgb(54, 58, 66),
-            chip: Color32::from_rgb(52, 56, 64),
-            keycap: Color32::from_rgb(46, 50, 58),
+            sidebar: Color32::from_rgb(17, 20, 27),
+            page: Color32::from_rgb(21, 25, 33),
+            card: Color32::from_rgb(26, 31, 40),
+            stroke: Color32::from_rgb(40, 47, 59),
+            chip: Color32::from_rgb(34, 40, 51),
+            keycap: Color32::from_rgb(30, 36, 46),
+            text: Color32::from_rgb(233, 237, 243),
         }
     } else {
         Pal {
-            sidebar: Color32::from_rgb(238, 240, 244),
-            page: Color32::from_rgb(247, 248, 250),
+            sidebar: Color32::from_rgb(240, 242, 246),
+            page: Color32::from_rgb(247, 248, 251),
             card: Color32::from_rgb(255, 255, 255),
-            stroke: Color32::from_rgb(222, 225, 231),
-            chip: Color32::from_rgb(233, 236, 241),
-            keycap: Color32::from_rgb(240, 242, 246),
+            stroke: Color32::from_rgb(224, 227, 233),
+            chip: Color32::from_rgb(234, 237, 242),
+            keycap: Color32::from_rgb(241, 243, 247),
+            text: Color32::from_rgb(28, 32, 38),
         }
     }
 }
@@ -68,6 +72,13 @@ fn setup_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("segoe".to_owned(), egui::FontData::from_owned(bytes));
         if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             f.insert(0, "segoe".to_owned());
+        }
+    }
+    // Segoe UI Symbol covers the nav glyphs (gear, keyboard, …); epaint falls back per glyph.
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui_symbol.ttf") {
+        fonts.font_data.insert("segoe_sym".to_owned(), egui::FontData::from_owned(bytes));
+        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            f.insert(1.min(f.len()), "segoe_sym".to_owned());
         }
     }
     ctx.set_fonts(fonts);
@@ -108,19 +119,20 @@ fn apply_style(ctx: &egui::Context, dark: bool) -> Pal {
     .into();
 
     style.spacing.item_spacing = vec2(10.0, 9.0);
-    style.spacing.button_padding = vec2(14.0, 6.0);
+    style.spacing.button_padding = vec2(16.0, 7.0);
     style.spacing.interact_size = vec2(40.0, 30.0);
     style.spacing.slider_width = 150.0;
 
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = pal.page;
     v.window_fill = pal.card;
-    v.extreme_bg_color = if dark { Color32::from_rgb(24, 26, 30) } else { Color32::from_rgb(244, 245, 248) };
+    v.extreme_bg_color = if dark { Color32::from_rgb(15, 18, 24) } else { Color32::from_rgb(241, 243, 247) };
     v.faint_bg_color = pal.keycap;
-    v.selection.bg_fill = ACCENT;
+    // One base text color; egui derives the weak/strong hierarchy from it.
+    v.override_text_color = Some(pal.text);
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 110);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     v.hyperlink_color = ACCENT;
-    v.slider_trailing_fill = true;
     v.window_rounding = Rounding::same(12.0);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.stroke);
     v.widgets.noninteractive.rounding = Rounding::same(8.0);
@@ -130,7 +142,7 @@ fn apply_style(ctx: &egui::Context, dark: bool) -> Pal {
     v.widgets.inactive.weak_bg_fill = pal.chip;
     v.widgets.inactive.bg_fill = pal.chip;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
-    v.widgets.hovered.weak_bg_fill = if dark { Color32::from_rgb(62, 67, 77) } else { Color32::from_rgb(224, 228, 235) };
+    v.widgets.hovered.weak_bg_fill = if dark { Color32::from_rgb(44, 51, 63) } else { Color32::from_rgb(224, 228, 235) };
     v.widgets.hovered.bg_stroke = Stroke::NONE;
     v.widgets.active.bg_stroke = Stroke::NONE;
     style.visuals = v;
@@ -150,7 +162,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     }
     if ui.is_rect_visible(rect) {
         let how = ui.ctx().animate_bool(resp.id, *on);
-        let off_col = if ui.visuals().dark_mode { Color32::from_rgb(78, 84, 96) } else { Color32::from_rgb(190, 195, 205) };
+        let off_col = if ui.visuals().dark_mode { Color32::from_rgb(64, 71, 84) } else { Color32::from_rgb(190, 195, 205) };
         let track = off_col.lerp_to_gamma(ACCENT, how);
         let radius = rect.height() / 2.0;
         ui.painter().rect_filled(rect, radius, track);
@@ -160,9 +172,18 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
+/// Selected-chip fill + text color (reference style: a lighter fill, not an accent pill).
+fn chip_selected(ui: &egui::Ui) -> (Color32, Color32) {
+    if ui.visuals().dark_mode {
+        (Color32::from_rgb(45, 52, 66), Color32::WHITE)
+    } else {
+        (Color32::from_rgb(205, 211, 221), ui.visuals().text_color())
+    }
+}
+
 /// Pill-shaped on/off chip (used for modifiers).
 fn chip(ui: &mut egui::Ui, pal: &Pal, text: &str, on: &mut bool) -> egui::Response {
-    let (bg, fg) = if *on { (ACCENT, Color32::WHITE) } else { (pal.chip, ui.visuals().text_color()) };
+    let (bg, fg) = if *on { chip_selected(ui) } else { (pal.chip, ui.visuals().weak_text_color()) };
     let r = ui.add(
         egui::Button::new(RichText::new(text).color(fg).size(14.0))
             .fill(bg)
@@ -178,7 +199,7 @@ fn chip(ui: &mut egui::Ui, pal: &Pal, text: &str, on: &mut bool) -> egui::Respon
 
 /// Single-choice chip; returns true when clicked.
 fn choice_chip(ui: &mut egui::Ui, pal: &Pal, text: &str, selected: bool) -> bool {
-    let (bg, fg) = if selected { (ACCENT, Color32::WHITE) } else { (pal.chip, ui.visuals().text_color()) };
+    let (bg, fg) = if selected { chip_selected(ui) } else { (pal.chip, ui.visuals().weak_text_color()) };
     ui.add(
         egui::Button::new(RichText::new(text).color(fg).size(14.0))
             .fill(bg)
@@ -233,6 +254,31 @@ fn weak(ui: &egui::Ui, text: &str) -> RichText {
     RichText::new(text).size(12.5).color(ui.visuals().weak_text_color())
 }
 
+/// Reference-style slider: uniform rail, blue knob, value label at the right.
+/// `frac` is 0..=1; `set` receives the same normalized value.
+fn slider(ui: &mut egui::Ui, frac: f64, set: impl FnOnce(f64), fmt: impl Fn(f64) -> String) {
+    let mut frac = frac.clamp(0.0, 1.0);
+    // right_to_left row(): the first widget added lands at the right edge, so the value goes there.
+    ui.label(RichText::new(fmt(frac)).monospace().size(13.0));
+    const RAIL_W: f32 = 150.0;
+    const KNOB_R: f32 = 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(RAIL_W + 2.0 * KNOB_R, 24.0), Sense::click_and_drag());
+    let rail_left = rect.left() + KNOB_R;
+    if resp.clicked() || resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            frac = (((p.x - rail_left) / RAIL_W) as f64).clamp(0.0, 1.0);
+        }
+    }
+    if ui.is_rect_visible(rect) {
+        let cy = rect.center().y;
+        ui.painter()
+            .rect_filled(egui::Rect::from_min_size(egui::pos2(rail_left, cy - 2.0), vec2(RAIL_W, 4.0)), 2.0, ui.visuals().widgets.inactive.bg_fill);
+        let knob_x = egui::lerp(rail_left..=(rail_left + RAIL_W), frac as f32);
+        ui.painter().circle_filled(egui::pos2(knob_x, cy), KNOB_R, ACCENT);
+    }
+    set(frac);
+}
+
 /// Setting row: title + description on the left, control on the right.
 fn row(ui: &mut egui::Ui, title: &str, desc: &str, controls: impl FnOnce(&mut egui::Ui)) {
     let w = ui.available_width();
@@ -249,28 +295,29 @@ fn row(ui: &mut egui::Ui, title: &str, desc: &str, controls: impl FnOnce(&mut eg
 }
 
 fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(26.0).strong());
-    ui.label(RichText::new(subtitle).color(ui.visuals().weak_text_color()));
-    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(22.0).strong());
+    ui.add_space(2.0);
+    ui.label(RichText::new(subtitle).size(12.5).color(ui.visuals().weak_text_color()));
+    ui.add_space(16.0);
 }
 
 fn section(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.label(RichText::new(text.to_uppercase()).size(11.5).strong().color(ui.visuals().weak_text_color()));
-    ui.add_space(2.0);
+    ui.add_space(3.0);
 }
 
-fn nav_item(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+fn nav_item(ui: &mut egui::Ui, selected: bool, glyph: &str, text: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     if selected {
-        ui.painter().rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(46, 125, 246, 40));
-        let bar = egui::Rect::from_min_size(rect.left_center() + vec2(0.0, -10.0), vec2(3.0, 20.0));
-        ui.painter().rect_filled(bar, 2.0, ACCENT);
+        let fill = if ui.visuals().dark_mode { Color32::from_rgb(38, 45, 57) } else { Color32::from_rgb(214, 219, 228) };
+        ui.painter().rect_filled(rect, 10.0, fill);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        ui.painter().rect_filled(rect, 10.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
-    let color = if selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-    ui.painter().text(rect.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(15.5), color);
+    let fg = if selected && ui.visuals().dark_mode { Color32::WHITE } else { ui.visuals().text_color() };
+    ui.painter().text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, glyph, FontId::proportional(16.0), fg);
+    ui.painter().text(rect.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(15.0), fg);
     resp
 }
 
@@ -570,13 +617,13 @@ enum Tab {
     About,
 }
 
-const TABS: [(Tab, &str); 6] = [
-    (Tab::General, "General"),
-    (Tab::Hotkeys, "Hotkeys"),
-    (Tab::Apps, "Apps"),
-    (Tab::Sounds, "Sounds"),
-    (Tab::Dict, "Dictionaries"),
-    (Tab::About, "About"),
+const TABS: [(Tab, &str, &str); 6] = [
+    (Tab::General, "\u{2699}", "General"),
+    (Tab::Hotkeys, "\u{2328}", "Hotkeys"),
+    (Tab::Apps, "\u{229E}", "Apps"),
+    (Tab::Sounds, "\u{266A}", "Sounds"),
+    (Tab::Dict, "\u{1F310}", "Dictionaries"),
+    (Tab::About, "\u{2139}", "About"),
 ];
 
 const HK_ROWS: [(&str, &str); 4] = [
@@ -802,7 +849,12 @@ impl App {
             });
             divider(ui);
             row(ui, "Minimum word length", "Shorter words are never corrected automatically.", |ui| {
-                ui.add(egui::Slider::new(&mut self.cfg.min_word_len, 2..=8));
+                slider(
+                    ui,
+                    self.cfg.min_word_len.saturating_sub(2) as f64 / 6.0,
+                    |v| self.cfg.min_word_len = (2.0 + v * 6.0).round() as usize,
+                    |v| format!("{}", (2.0 + v * 6.0).round() as usize),
+                );
             });
             divider(ui);
             ui.label(weak(ui, "Which languages take part, and their dictionaries: see the Dictionaries page."));
@@ -839,10 +891,14 @@ impl App {
                 "Restore selection and caret up to",
                 "Putting the selection or caret back costs one keystroke per character, so very long texts are skipped (the caret stays at the right end). 0 = no limit.",
                 |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut self.cfg.selection_restore_limit, 0..=20000)
-                            .logarithmic(true)
-                            .suffix(" chars"),
+                    slider(
+                        ui,
+                        (1.0 + self.cfg.selection_restore_limit as f64).log10() / 20001f64.log10(),
+                        |v| self.cfg.selection_restore_limit = (10f64.powf(v * 20001f64.log10()) - 1.0).round() as usize,
+                        |v| {
+                            let n = (10f64.powf(v * 20001f64.log10()) - 1.0).round() as usize;
+                            if n == 0 { "no limit".to_owned() } else { format!("{n} chars") }
+                        },
                     );
                 },
             );
@@ -953,10 +1009,11 @@ impl App {
             });
             divider(ui);
             row(ui, "Volume", "", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.cfg.sounds.volume, 0.0..=1.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                slider(
+                    ui,
+                    self.cfg.sounds.volume as f64,
+                    |v| self.cfg.sounds.volume = v as f32,
+                    |v| format!("{:.0}%", v * 100.0),
                 );
             });
         });
@@ -1166,17 +1223,18 @@ impl eframe::App for App {
             .frame(Frame::none().fill(pal.sidebar).inner_margin(Margin::symmetric(12.0, 18.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    draw_logo(ui, 34.0);
+                    ui.add_space(4.0);
+                    draw_logo(ui, 36.0);
+                    ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(RichText::new("Retypr").size(18.0).strong());
-                        ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(ui.visuals().weak_text_color()));
+                        ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.5).color(ui.visuals().weak_text_color()));
                     });
                 });
-                ui.add_space(18.0);
-                for (t, name) in TABS {
-                    if nav_item(ui, self.tab == t, name).clicked() {
+                ui.add_space(22.0);
+                for (t, glyph, name) in TABS {
+                    if nav_item(ui, self.tab == t, glyph, name).clicked() {
                         self.tab = t;
                         self.status.clear();
                     }
@@ -1210,11 +1268,11 @@ impl eframe::App for App {
                             .fill(ACCENT)
                             .stroke(Stroke::NONE)
                             .rounding(8.0)
-                            .min_size(vec2(130.0, 34.0));
+                            .min_size(vec2(124.0, 34.0));
                         if ui.add_enabled(can_save, save).clicked() {
                             self.save();
                         }
-                        if ui.add_enabled(dirty, egui::Button::new("Discard").min_size(vec2(84.0, 34.0))).clicked() {
+                        if ui.add_enabled(dirty, egui::Button::new("Discard").rounding(8.0).min_size(vec2(84.0, 34.0))).clicked() {
                             self.discard(ctx);
                         }
                     });
