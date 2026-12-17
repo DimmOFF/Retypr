@@ -577,10 +577,17 @@ fn build_model_from_config(cfg: &XkbConfig) -> LayoutModel {
     for raw in min..=max {
         let kc = Keycode::new(raw);
         let layouts_for_key = keymap.num_layouts_for_key(kc) as usize;
-        for (l, slot) in slots.iter_mut().enumerate().take(n.min(layouts_for_key)) {
-            let levels = keymap.num_levels_for_key(kc, l as u32).min(4);
+        if layouts_for_key == 0 {
+            continue;
+        }
+        for (l, slot) in slots.iter_mut().enumerate().take(n) {
+            // A key may be defined in fewer groups than the keymap has (Space, digits, ...).
+            // xkbcommon then uses the first group for the missing layouts, so do the same here:
+            // otherwise those characters would be missing from the typing map of the other layouts.
+            let group = if l < layouts_for_key { l as u32 } else { 0 };
+            let levels = keymap.num_levels_for_key(kc, group).min(4);
             for level in 0..levels {
-                let syms = keymap.key_get_syms_by_level(kc, l as u32, level);
+                let syms = keymap.key_get_syms_by_level(kc, group, level);
                 if syms.len() != 1 {
                     continue;
                 }
@@ -2325,6 +2332,7 @@ mod tests {
         assert_eq!(m.typing[0].get(&'a'), Some(&(30, 0)));
         assert_eq!(m.typing[0].get(&'A'), Some(&(30, 1)));
         assert_eq!(m.typing[0].get(&' '), Some(&(57, 0)));
+        assert_eq!(m.typing[1].get(&' '), Some(&(57, 0)));
         assert_eq!(m.typing[1].get(&'ф'), Some(&(30, 0)));
         assert_eq!(m.typing[1].get(&'Ф'), Some(&(30, 1)));
         assert!(!m.typing[0].contains_key(&'ф'));
@@ -2349,6 +2357,7 @@ mod tests {
         let dep = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
         state.update_mask(dep, 0, 0, 0, 0, 1);
         assert_eq!(state.key_get_utf8(a), "Ф");
+        assert_eq!(state.key_get_utf8(Keycode::new(57 + 8)), " ");
         state.update_key(shift, KeyDirection::Up);
         assert_eq!(state.key_get_utf8(a), "ф");
         // Back to US

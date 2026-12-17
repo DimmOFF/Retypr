@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.2
+* Fix the missing trailing space when auto-correcting **English → Russian**. The synthetic typing map only
+  contained keys that xkbcommon reports for every layout group; keys defined in just one group (Space, digits)
+  were missing from the Russian map, so the trailing space was silently skipped. Such keys are now available
+  in every layout. This also makes digits and other common keys type correctly after conversion.
+* The 0.4.1 fix is included: auto-switching waits for the physical Space release, so the synthetic trailing
+  space is not dropped as a duplicate of the still-held physical key on Wayland.
+
+## 0.4.1
+* Fix the trailing space disappearing after automatic word correction on Linux/Wayland. Auto-switching now
+  waits for the physical Space key release before erasing and retyping the word, so the synthetic trailing
+  space is not dropped as a duplicate of the still-held physical key.
+
 ## 0.4.0
 * **Flexible hotkeys**: *Settings > Hotkeys* now has a **Record** button that captures any key combination
   (press `Esc` to cancel) instead of requiring the drop-downs only; the manual modifier chips and key list are

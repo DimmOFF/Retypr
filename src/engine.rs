@@ -148,6 +148,9 @@ pub struct Engine {
     taps: DoubleTap,
     word: Vec<char>, // the current / last word, as it is on screen right now
     tail: String,    // spaces after the word
+    /// Auto-switching is waiting for the Space release: typing the corrected word while the physical
+    /// Space is still held makes the compositor/app drop the synthetic trailing space as a duplicate.
+    auto_pending: bool,
     cycle: Option<Cycle>,
     sel: Arc<Mutex<Option<SelCycle>>>,
     shift: bool,
@@ -211,6 +214,7 @@ impl Engine {
             taps: DoubleTap::default(),
             word: vec![],
             tail: String::new(),
+            auto_pending: false,
             cycle: None,
             sel: Arc::new(Mutex::new(None)),
             shift: false,
@@ -223,6 +227,7 @@ impl Engine {
     fn reset(&mut self) {
         self.word.clear();
         self.tail.clear();
+        self.auto_pending = false;
         self.cycle = None;
         if let Ok(mut g) = self.sel.try_lock() {
             *g = None;
@@ -357,10 +362,20 @@ impl Engine {
             return false;
         }
         if self.mode == AppMode::Off {
+            self.auto_pending = false;
             return false;
         }
         if let Some(swallow) = self.hotkey(ev) {
             return swallow;
+        }
+        // Auto-correction runs when the Space is released, not while it is still held: a synthetic
+        // Space press sent while the physical one is down is treated as a duplicate and dropped,
+        // which used to make the corrected word lose its trailing space.
+        if ev.key == K::Space && !ev.down {
+            if std::mem::take(&mut self.auto_pending) && !self.busy.load(Ordering::SeqCst) {
+                self.try_auto();
+            }
+            return false;
         }
         if ev.key == K::Reset && ev.down {
             self.reset(); // Enter, Tab, arrows, Esc...
@@ -382,7 +397,7 @@ impl Engine {
                 if !self.word.is_empty() {
                     self.tail.push(' ');
                     if state::auto() && self.mode == AppMode::Normal && self.tail.len() == 1 {
-                        self.try_auto();
+                        self.auto_pending = true;
                     }
                 }
             }
