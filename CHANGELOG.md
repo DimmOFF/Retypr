@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0
+* **Flexible hotkeys**: *Settings > Hotkeys* now has a **Record** button that captures any key combination
+  (press `Esc` to cancel) instead of requiring the drop-downs only; the manual modifier chips and key list are
+  still available for keys that cannot be captured (such as `Pause`).
+* **Double-tap shortcuts**: bind a double press of `Ctrl`, `Shift`, `Alt` or `Win` to any action, either by
+  double-tapping the modifier while recording or with the "Or double-tap" selector. Config syntax:
+  `DoubleCtrl`, `DoubleShift`, `DoubleAlt`, `DoubleWin` (also accepts `Ctrl+Ctrl`, `Shift+Shift`, etc.).
+  Double taps are detected only when the modifier is pressed twice alone within ~400 ms; chords and key repeats
+  are ignored.
+* Hotkeys now support punctuation keys: `-`, `=`, `[`, `]`, `\`, `;`, `'`, `,`, `.`, `/` and `+`
+  (config names: `Minus`, `Equals`, `OpenBracket`, `CloseBracket`, `Backslash`, `Semicolon`, `Quote`,
+  `Comma`, `Period`, `Slash`, `Plus`).
+
+## 0.3.0
+* **Linux support**: tray icon (StatusNotifierItem), settings window, start at login, and a `.deb` package
+  (`packaging/linux/build-deb.sh`). Keyboard input is read from `/dev/input/event*`; layout switching uses the
+  COSMIC Wayland protocol (`zcosmic_keyboard_layout_manager_v1`) with X11 XKB fallback.
+* Wayland synthetic input now goes through a uinput virtual keyboard (with a udev `uaccess` rule) instead of
+  enigo's `zwp_virtual_keyboard_v1` keymap. That keymap reset the compositor's active layout group to 0,
+  discarded the first Backspace (`KEY_RESERVED`) and was replaced on the next physical keypress, so
+  auto-correction appended the corrected word instead of replacing the mistyped one and never switched the
+  system layout to Russian. Both word replacement and layout switching now work in either direction.
+* Selection conversion on Wayland pastes via the clipboard and restores the caret/selection; clipboard
+  shortcuts temporarily use a Latin layout so Ctrl+C / Ctrl+V work from any layout.
+* App icon installed in all hicolor sizes (16-1024 px); the package install refreshes icon, desktop and udev
+  caches.
+
 ## 0.2.6
 * **Freeze of winit-based apps (e.g. PhotoCraft) found and worked around.** Apps built on winit 0.30 freeze for good
   when the keyboard layout is switched from outside (a known winit bug fixed in winit 0.31, rust-windowing/winit#4582);

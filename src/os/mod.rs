@@ -102,10 +102,15 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use self::macos::*;
 
-// Linux and everything else: best-effort backend
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use self::linux::*;
+
+// Other Unix systems: best-effort backend
+#[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
 mod generic;
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
 pub use self::generic::*;
 
 #[cfg(test)]

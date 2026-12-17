@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Retypr
+Comment=Automatic keyboard layout switcher and typo corrector
+Exec=/usr/bin/retypr
+Icon=retypr
+Terminal=false
+Categories=Utility;
+StartupNotify=false

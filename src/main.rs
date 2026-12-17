@@ -2,23 +2,26 @@
 // For debugging with logs use `build.cmd debug`.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod autostart;
 mod config;
 mod detector;
 mod engine;
 mod hotkey;
 mod instance;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod icon;
 mod lang;
 mod layout_map;
 mod macplat;
 mod os;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod settings;
 mod sound;
 mod state;
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
+mod tray;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 
@@ -38,13 +41,13 @@ fn main() {
 
 /// Called ~7 times a second in the main thread: lets the tray follow the state.
 fn tick() {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     tray::tick();
 }
 
 /// The program is exiting: close the settings window and remove the tray icon.
 fn on_exit() {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         tray::close_settings();
         tray::shutdown();
@@ -55,7 +58,7 @@ fn run() -> anyhow::Result<()> {
     env_logger::init();
 
     // `Retypr --settings` opens the settings window (a separate process, no keyboard hook)
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         if std::env::args().any(|a| a == "--settings") {
             return settings::run();
@@ -86,7 +89,7 @@ fn run() -> anyhow::Result<()> {
     state::init(&cfg);
 
     // the program folder may have been moved: keep "start at login" pointing at this copy
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     autostart::refresh_if_enabled();
 
     let (keys, warns) = hotkey::Bindings::from_config(&cfg.hotkeys);
@@ -108,7 +111,7 @@ fn run() -> anyhow::Result<()> {
     // The tray / menu bar icon is created by the OS layer at the right moment (inside the main loop).
     let toggle_hint = cfg.hotkeys.toggle_auto.clone();
     let init_ui = move || -> anyhow::Result<()> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         tray::init(&toggle_hint)?;
         let _ = &toggle_hint;
         Ok(())

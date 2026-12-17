@@ -3,7 +3,7 @@
 use crate::{
     autostart,
     config::{CaretSide, Config, HotkeysConfig},
-    hotkey::{self, Hotkey},
+    hotkey::{self, Hotkey, Modifier},
     icon::{self, IconKind},
     lang::Lang,
     os,
@@ -16,7 +16,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const GITHUB_URL: &str = "https://github.com/DimmOFF/Retypr";
@@ -102,6 +102,13 @@ mod os_text {
     pub const SYSTEM: &str = "macOS";
     pub const ALT: &str = "Option";
     pub const META: &str = "Cmd";
+}
+#[cfg(target_os = "linux")]
+mod os_text {
+    pub const START_LABEL: &str = "Start at login";
+    pub const SYSTEM: &str = "Linux";
+    pub const ALT: &str = "Alt";
+    pub const META: &str = "Super";
 }
 
 fn apply_style(ctx: &egui::Context, dark: bool) -> Pal {
@@ -341,7 +348,13 @@ fn draw_logo(ui: &mut egui::Ui, size: f32) {
 
 /// The OS command that opens a file, folder or URL with its default application.
 fn opener() -> &'static str {
-    if cfg!(target_os = "macos") { "open" } else { "explorer" }
+    if cfg!(target_os = "linux") {
+        "xdg-open"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "explorer"
+    }
 }
 
 fn open_url(url: &str) {
@@ -638,10 +651,17 @@ pub fn run() -> anyhow::Result<()> {
     if !inst.is_single() {
         return Ok(()); // the settings window is already open
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(dir) = Config::dir() {
+        // Drop stale requests from a previous session before showing the window.
+        let _ = std::fs::remove_file(dir.join(".settings-raise"));
+        let _ = std::fs::remove_file(dir.join(".settings-close"));
+    }
     let cfg = Config::load_or_create()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(SETTINGS_TITLE)
+            .with_app_id("retypr")
             .with_inner_size([820.0, 600.0])
             .with_min_inner_size([700.0, 480.0])
             .with_icon(egui::IconData {
@@ -661,11 +681,120 @@ fn parse_or(s: &str, default: &str) -> Hotkey {
     Hotkey::parse(s).or_else(|_| Hotkey::parse(default)).unwrap_or_default()
 }
 
+fn mod_label(m: Modifier) -> &'static str {
+    match m {
+        Modifier::Ctrl => "Ctrl",
+        Modifier::Alt => os_text::ALT,
+        Modifier::Shift => "Shift",
+        Modifier::Meta => os_text::META,
+    }
+}
+
+/// egui key -> canonical hotkey key name (see hotkey.rs).
+fn egui_key_name(k: egui::Key) -> Option<&'static str> {
+    use egui::Key::*;
+    Some(match k {
+        ArrowDown => "down",
+        ArrowLeft => "left",
+        ArrowRight => "right",
+        ArrowUp => "up",
+        Escape => "escape",
+        Tab => "tab",
+        Backspace => "backspace",
+        Enter => "enter",
+        Space => "space",
+        Insert => "insert",
+        Delete => "delete",
+        Home => "home",
+        End => "end",
+        PageUp => "pageup",
+        PageDown => "pagedown",
+        Backtick => "grave",
+        Minus => "minus",
+        Equals => "equals",
+        Plus => "plus",
+        OpenBracket => "openbracket",
+        CloseBracket => "closebracket",
+        Backslash | Pipe => "backslash",
+        Semicolon | Colon => "semicolon",
+        Quote => "quote",
+        Comma => "comma",
+        Period => "period",
+        Slash | Questionmark => "slash",
+        Num0 => "0",
+        Num1 => "1",
+        Num2 => "2",
+        Num3 => "3",
+        Num4 => "4",
+        Num5 => "5",
+        Num6 => "6",
+        Num7 => "7",
+        Num8 => "8",
+        Num9 => "9",
+        A => "a",
+        B => "b",
+        C => "c",
+        D => "d",
+        E => "e",
+        F => "f",
+        G => "g",
+        H => "h",
+        I => "i",
+        J => "j",
+        K => "k",
+        L => "l",
+        M => "m",
+        N => "n",
+        O => "o",
+        P => "p",
+        Q => "q",
+        R => "r",
+        S => "s",
+        T => "t",
+        U => "u",
+        V => "v",
+        W => "w",
+        X => "x",
+        Y => "y",
+        Z => "z",
+        F1 => "f1",
+        F2 => "f2",
+        F3 => "f3",
+        F4 => "f4",
+        F5 => "f5",
+        F6 => "f6",
+        F7 => "f7",
+        F8 => "f8",
+        F9 => "f9",
+        F10 => "f10",
+        F11 => "f11",
+        F12 => "f12",
+        F13 => "f13",
+        F14 => "f14",
+        F15 => "f15",
+        F16 => "f16",
+        F17 => "f17",
+        F18 => "f18",
+        F19 => "f19",
+        F20 => "f20",
+        F21 => "f21",
+        F22 => "f22",
+        F23 => "f23",
+        F24 => "f24",
+        _ => return None,
+    })
+}
+
 struct App {
     cfg: Config,
     saved_cfg: Config,
     tab: Tab,
     hk: [Hotkey; 4],
+    /// index of the hotkey row currently recording a key combination
+    recording: Option<usize>,
+    /// modifier state and last modifier release used to detect a double tap while recording
+    rec_mods: egui::Modifiers,
+    rec_last_release: Option<(Modifier, Instant)>,
     /// languages of the keyboard layouts installed in the system
     installed: Vec<Lang>,
     all_keys: Vec<&'static str>,
@@ -701,6 +830,9 @@ impl App {
         let mut app = Self {
             tab: Tab::General,
             hk,
+            recording: None,
+            rec_mods: egui::Modifiers::NONE,
+            rec_last_release: None,
             installed: os::installed_languages(),
             all_keys: hotkey::all_keys(),
             new_auto_app: String::new(),
@@ -774,13 +906,13 @@ impl App {
     fn conflicts(&self) -> Vec<String> {
         let mut v = vec![];
         for i in 0..4 {
-            if self.hk[i].key.is_empty() {
+            if self.hk[i].is_empty() {
                 v.push(format!("Choose a key for \"{}\".", HK_ROWS[i].0));
             }
         }
         for i in 0..4 {
             for j in i + 1..4 {
-                if !self.hk[i].key.is_empty() && self.hk[i] == self.hk[j] {
+                if !self.hk[i].is_empty() && self.hk[i] == self.hk[j] {
                     v.push(format!(
                         "\"{}\" and \"{}\" use the same shortcut ({}).",
                         HK_ROWS[i].0,
@@ -823,8 +955,8 @@ impl App {
         self.status = "Changes discarded.".into();
     }
 
-    /// macOS: the menu bar process asks us to come to the front / to close through small files in the data folder.
-    #[cfg(target_os = "macos")]
+    /// macOS / Linux: the tray process asks us to come to the front / to close through small files in the data folder.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn handle_requests(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(400)); // keep polling while idle
         let Some(dir) = Config::dir() else { return };
@@ -835,6 +967,99 @@ impl App {
         }
         if take(".settings-close") {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn start_recording(&mut self, ctx: &egui::Context, index: usize) {
+        self.recording = Some(index);
+        self.rec_mods = ctx.input(|i| i.modifiers);
+        self.rec_last_release = None;
+        self.status = format!("Recording \"{}\": press a combination or double-tap a modifier.", HK_ROWS[index].0);
+    }
+
+    /// While a hotkey row is recording, consume keyboard input and capture either a chord or a
+    /// double tap of Ctrl / Alt / Shift / Win.
+    fn capture_hotkey(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.recording else { return };
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        let mods = ctx.input(|i| i.modifiers);
+        let now = Instant::now();
+        let mut captured: Option<Hotkey> = None;
+        for m in Modifier::ALL {
+            let (on, was) = match m {
+                Modifier::Ctrl => (mods.ctrl, self.rec_mods.ctrl),
+                Modifier::Alt => (mods.alt, self.rec_mods.alt),
+                Modifier::Shift => (mods.shift, self.rec_mods.shift),
+                Modifier::Meta => (mods.mac_cmd, self.rec_mods.mac_cmd),
+            };
+            if was && !on {
+                self.rec_last_release = Some((m, now));
+            } else if !was && on {
+                if let Some((last, at)) = self.rec_last_release.take() {
+                    if last == m && now.saturating_duration_since(at) <= Duration::from_millis(400) {
+                        captured = Some(Hotkey::Double(m));
+                    }
+                }
+            }
+        }
+        self.rec_mods = mods;
+
+        let mut cancel = false;
+        let mut unsupported = false;
+        let mut key_captured: Option<Hotkey> = None;
+        let mut non_modifier = false;
+        ctx.input_mut(|i| {
+            let events = std::mem::take(&mut i.events);
+            let mut keep = Vec::with_capacity(events.len());
+            for ev in events {
+                match ev {
+                    egui::Event::Key { key, physical_key, pressed, repeat, modifiers, .. } => {
+                        if !pressed || repeat {
+                            continue;
+                        }
+                        non_modifier = true;
+                        if key == egui::Key::Escape && modifiers.is_none() {
+                            cancel = true;
+                            continue;
+                        }
+                        match physical_key.or(Some(key)).and_then(egui_key_name) {
+                            Some(name) => {
+                                key_captured = Some(Hotkey::chord(
+                                    modifiers.ctrl,
+                                    modifiers.alt,
+                                    modifiers.shift,
+                                    modifiers.mac_cmd,
+                                    name,
+                                ));
+                            }
+                            None => unsupported = true,
+                        }
+                    }
+                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => {}
+                    other => keep.push(other),
+                }
+            }
+            i.events = keep;
+        });
+
+        if non_modifier {
+            self.rec_last_release = None;
+            captured = None;
+        }
+        if key_captured.is_some() {
+            captured = key_captured;
+        }
+        if let Some(hk) = captured {
+            self.hk[index] = hk;
+            self.recording = None;
+            self.status = format!("Recorded {}.", self.hk[index].to_config_string());
+        } else if cancel {
+            self.recording = None;
+            self.rec_last_release = None;
+            self.status = "Recording cancelled.".into();
+        } else if unsupported {
+            self.status = "That key is not supported. Press another key or pick one from the list.".into();
         }
     }
 
@@ -917,7 +1142,11 @@ impl App {
     }
 
     fn page_hotkeys(&mut self, ui: &mut egui::Ui, pal: &Pal, conflicts: &[String]) {
-        page_header(ui, "Hotkeys", "Pick modifiers and a key. \"Break\" is Ctrl+Pause.");
+        page_header(
+            ui,
+            "Hotkeys",
+            "Click Record and press any key combination, or double-tap Ctrl, Shift or Alt.",
+        );
         for c in conflicts {
             card(ui, pal, |ui| {
                 ui.label(RichText::new(c).color(BAD));
@@ -930,36 +1159,89 @@ impl App {
                 ui.label(RichText::new(*title).size(15.5).strong());
                 ui.label(weak(ui, hint));
                 ui.add_space(6.0);
+
+                let is_recording = self.recording == Some(i);
                 ui.horizontal(|ui| {
-                    let hk = &mut self.hk[i];
-                    chip(ui, pal, "Ctrl", &mut hk.ctrl);
-                    chip(ui, pal, os_text::ALT, &mut hk.alt);
-                    chip(ui, pal, "Shift", &mut hk.shift);
-                    chip(ui, pal, os_text::META, &mut hk.meta);
-                    ui.label("+");
-                    egui::ComboBox::from_id_salt(i)
-                        .width(130.0)
-                        .selected_text(hotkey::pretty(hk.key))
-                        .show_ui(ui, |ui| {
-                            for k in &self.all_keys {
-                                ui.selectable_value(&mut hk.key, *k, hotkey::pretty(k));
-                            }
-                        });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Reset").clicked() {
-                            *hk = parse_or(default_strs[i], default_strs[i]);
+                    let label = if is_recording { "Listening… (Esc cancels)" } else { "Record" };
+                    let button = egui::Button::new(label).min_size(vec2(176.0, 30.0));
+                    if ui.add(button).clicked() {
+                        if is_recording {
+                            self.recording = None;
+                            self.status = "Recording cancelled.".into();
+                        } else {
+                            self.start_recording(ui.ctx(), i);
                         }
+                    }
+                    if ui.button("Reset").clicked() {
+                        self.hk[i] = parse_or(default_strs[i], default_strs[i]);
+                        self.recording = None;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(weak(ui, "Or double-tap:"));
+                        let current = match &self.hk[i] {
+                            Hotkey::Double(m) => Some(*m),
+                            _ => None,
+                        };
+                        egui::ComboBox::from_id_salt(("double", i))
+                            .width(96.0)
+                            .selected_text(current.map(mod_label).unwrap_or("none"))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(current.is_none(), "none").clicked() && current.is_some() {
+                                    self.hk[i] = Hotkey::default();
+                                }
+                                for m in Modifier::ALL {
+                                    if ui.selectable_label(current == Some(m), mod_label(m)).clicked() {
+                                        self.hk[i] = Hotkey::Double(m);
+                                        self.recording = None;
+                                    }
+                                }
+                            });
                     });
                 });
                 ui.add_space(4.0);
+
+                if let Hotkey::Double(m) = &self.hk[i] {
+                    let m = *m;
+                    ui.horizontal(|ui| {
+                        ui.label(weak(ui, "Trigger"));
+                        keycap(ui, pal, mod_label(m));
+                        keycap(ui, pal, mod_label(m));
+                        ui.label(weak(ui, "quickly, twice in a row"));
+                    });
+                } else if let Hotkey::Chord { ctrl, alt, shift, meta, key } = &mut self.hk[i] {
+                    ui.horizontal(|ui| {
+                        chip(ui, pal, "Ctrl", ctrl);
+                        chip(ui, pal, os_text::ALT, alt);
+                        chip(ui, pal, "Shift", shift);
+                        chip(ui, pal, os_text::META, meta);
+                        ui.label("+");
+                        egui::ComboBox::from_id_salt(i)
+                            .width(130.0)
+                            .selected_text(if key.is_empty() { "Choose key".to_string() } else { hotkey::pretty(key) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(key, "", "(choose key)");
+                                for k in &self.all_keys {
+                                    ui.selectable_value(key, *k, hotkey::pretty(k));
+                                }
+                            });
+                    });
+                }
+
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(weak(ui, "Shortcut"));
-                    let s = self.hk[i].to_config_string();
-                    for (n, part) in s.split('+').enumerate() {
-                        if n > 0 {
-                            ui.label("+");
+                    if self.hk[i].is_empty() {
+                        ui.label(RichText::new("not set").color(WARN));
+                    } else {
+                        for (n, part) in self.hk[i].display_parts().into_iter().enumerate() {
+                            if n > 0 {
+                                ui.label("+");
+                            }
+                            keycap(ui, pal, &part);
                         }
-                        keycap(ui, pal, part);
+                        if matches!(self.hk[i], Hotkey::Double(_)) {
+                            ui.label(weak(ui, "(double tap)"));
+                        }
                     }
                 });
             });
@@ -968,6 +1250,13 @@ impl App {
 
     fn page_apps(&mut self, ui: &mut egui::Ui, pal: &Pal) {
         page_header(ui, "Apps", "Per-application behavior. Use the executable name, e.g. code.exe.");
+        #[cfg(target_os = "linux")]
+        card(ui, pal, |ui| {
+            ui.label(weak(
+                ui,
+                "Per-application rules are not active on Linux yet: the focused application is not detected. The lists are kept in config.toml for when this is supported.",
+            ));
+        });
         section(ui, "No auto-switching");
         card(ui, pal, |ui| {
             ui.label(weak(ui, "Manual hotkeys still work. Good for IDEs and terminals. The tray icon turns half gray while such an app has focus."));
@@ -1032,7 +1321,11 @@ impl App {
         });
         ui.label(weak(
             ui,
-            "Paths are shown in full; inside the program folder they are stored relative to it. Files you pick elsewhere are copied into the \"sounds\" folder next to Retypr.exe, so the program folder stays portable.",
+            if cfg!(target_os = "linux") {
+                "Paths are shown in full; inside the data folder they are stored relative to it. Files you pick elsewhere are copied into its \"sounds\" folder, so the data folder stays portable."
+            } else {
+                "Paths are shown in full; inside the program folder they are stored relative to it. Files you pick elsewhere are copied into the \"sounds\" folder next to Retypr.exe, so the program folder stays portable."
+            },
         ));
     }
 
@@ -1190,7 +1483,11 @@ impl App {
             ui.add_space(4.0);
             ui.label(weak(
                 ui,
-                "Settings, dictionaries and sounds live next to Retypr.exe. Move the whole program folder anywhere; relative paths keep working.",
+                if cfg!(target_os = "linux") {
+                    "Settings, dictionaries and sounds live in the data folder shown above (~/.config/retypr when installed; a portable data folder next to the executable when its folder is writable). Relative paths keep working."
+                } else {
+                    "Settings, dictionaries and sounds live next to Retypr.exe. Move the whole program folder anywhere; relative paths keep working."
+                },
             ));
         });
         ui.label(weak(ui, "Changes are applied by the running Retypr automatically; no restart needed."));
@@ -1205,14 +1502,18 @@ impl eframe::App for App {
             self.restyle(ctx);
             self.styled = true;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.handle_requests(ctx);
+        self.capture_hotkey(ctx);
         let pal = self.pal;
         let conflicts = self.conflicts();
         let dirty = self.snapshot() != self.saved;
         let can_save = dirty && conflicts.is_empty();
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && can_save {
+        if self.recording.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && can_save
+        {
             self.save();
         }
 

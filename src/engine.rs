@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     detector::Detector,
-    hotkey::{Action, Bindings},
+    hotkey::{Action, Bindings, Modifier},
     lang::Lang,
     os::{self, AfterConvert, KeyEvent, LayoutId, K},
     sound::{SoundEvent, Sounds},
@@ -11,8 +11,75 @@ use std::{
     collections::HashSet,
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// Maximum time between releasing one modifier tap and pressing it again.
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
+/// A modifier held longer than this is not a tap (it was probably part of a chord).
+const DOUBLE_TAP_PRESS: Duration = Duration::from_millis(350);
+
+/// Detects two quick taps of the same modifier without any other key in between.
+#[derive(Default)]
+struct DoubleTap {
+    down: [Option<Instant>; 4],
+    /// The modifier was used with another key, so its release must not count as a tap.
+    used: [bool; 4],
+    /// (modifier, press time, release time) of the last clean tap.
+    last: Option<(Modifier, Instant, Instant)>,
+}
+
+impl DoubleTap {
+    fn modifier_down(&mut self, modifier: Modifier, now: Instant) -> bool {
+        let i = modifier.index();
+        if self.down[i].is_some() {
+            return false; // auto-repeat while the key is held
+        }
+        self.down[i] = Some(now);
+        self.used[i] = false;
+        if (0..self.down.len()).any(|j| j != i && self.down[j].is_some()) {
+            // A modifier held together with another one is a chord, not a tap.
+            for j in 0..self.down.len() {
+                if self.down[j].is_some() {
+                    self.used[j] = true;
+                }
+            }
+            self.last = None;
+            return false;
+        }
+        // Any modifier press ends the previous tap: either it becomes a double tap, or the
+        // sequence is broken by a different modifier.
+        let Some((last_modifier, down_at, up_at)) = self.last.take() else {
+            return false;
+        };
+        let fired = last_modifier == modifier
+            && now.saturating_duration_since(up_at) <= DOUBLE_TAP_WINDOW
+            && up_at.saturating_duration_since(down_at) <= DOUBLE_TAP_PRESS;
+        if fired {
+            self.used[i] = true; // a third tap must not fire again
+        }
+        fired
+    }
+
+    fn modifier_up(&mut self, modifier: Modifier, now: Instant) {
+        let i = modifier.index();
+        if let Some(down_at) = self.down[i].take() {
+            if !self.used[i] {
+                self.last = Some((modifier, down_at, now));
+            }
+        }
+    }
+
+    /// A non-modifier key was pressed: the modifier was used in a chord, not tapped alone.
+    fn cancel(&mut self) {
+        self.last = None;
+        for i in 0..self.down.len() {
+            if self.down[i].is_some() {
+                self.used[i] = true;
+            }
+        }
+    }
+}
 
 struct Rules {
     disabled: HashSet<String>,
@@ -77,6 +144,8 @@ pub struct Engine {
     disabled_langs: HashSet<Lang>,
     /// keys whose press we swallowed as a hotkey (so the release / auto-repeat is swallowed as well)
     swallowed: HashSet<&'static str>,
+    /// double taps of Ctrl / Alt / Shift / Win
+    taps: DoubleTap,
     word: Vec<char>, // the current / last word, as it is on screen right now
     tail: String,    // spaces after the word
     cycle: Option<Cycle>,
@@ -117,6 +186,7 @@ impl Engine {
         self.after = AfterConvert::from_config(cfg);
         self.disabled_langs = parse_disabled(cfg);
         self.swallowed.clear();
+        self.taps = DoubleTap::default();
         self.reset();
         self.refresh_app();
     }
@@ -138,6 +208,7 @@ impl Engine {
             keys,
             disabled_langs: parse_disabled(&cfg),
             swallowed: HashSet::new(),
+            taps: DoubleTap::default(),
             word: vec![],
             tail: String::new(),
             cycle: None,
@@ -207,14 +278,77 @@ impl Engine {
     }
 
     /// true = swallow the event (the application will not see it).
+    fn fire_double(&mut self, modifier: Modifier) {
+        if self.mode == AppMode::Off || self.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(action) = self.keys.find_double(modifier) else { return };
+        if matches!(modifier, Modifier::Alt | Modifier::Meta) {
+            os::mask_menu();
+        }
+        self.run_action(action);
+    }
+
     pub fn handle(&mut self, ev: &KeyEvent) -> bool {
         // Always track the modifiers
+        let now = Instant::now();
         match ev.key {
-            K::Shift => { self.shift = ev.down; return false; }
-            K::Ctrl => { self.ctrl = ev.down; return false; }
-            K::Alt => { self.alt = ev.down; return false; }
-            K::Meta => { self.meta = ev.down; return false; }
+            K::Shift => {
+                let fire = if ev.down {
+                    self.taps.modifier_down(Modifier::Shift, now)
+                } else {
+                    self.taps.modifier_up(Modifier::Shift, now);
+                    false
+                };
+                self.shift = ev.down;
+                if fire {
+                    self.fire_double(Modifier::Shift);
+                }
+                return false;
+            }
+            K::Ctrl => {
+                let fire = if ev.down {
+                    self.taps.modifier_down(Modifier::Ctrl, now)
+                } else {
+                    self.taps.modifier_up(Modifier::Ctrl, now);
+                    false
+                };
+                self.ctrl = ev.down;
+                if fire {
+                    self.fire_double(Modifier::Ctrl);
+                }
+                return false;
+            }
+            K::Alt => {
+                let fire = if ev.down {
+                    self.taps.modifier_down(Modifier::Alt, now)
+                } else {
+                    self.taps.modifier_up(Modifier::Alt, now);
+                    false
+                };
+                self.alt = ev.down;
+                if fire {
+                    self.fire_double(Modifier::Alt);
+                }
+                return false;
+            }
+            K::Meta => {
+                let fire = if ev.down {
+                    self.taps.modifier_down(Modifier::Meta, now)
+                } else {
+                    self.taps.modifier_up(Modifier::Meta, now);
+                    false
+                };
+                self.meta = ev.down;
+                if fire {
+                    self.fire_double(Modifier::Meta);
+                }
+                return false;
+            }
             _ => {}
+        }
+        if ev.down {
+            self.taps.cancel();
         }
         // Synthetic event: the focused window changed / a mouse click - drop the word, recompute the mode
         if ev.key == K::Reset && ev.down && ev.name.is_empty() {
@@ -418,5 +552,57 @@ mod tests {
         let s = parse_disabled(&cfg);
         assert!(s.contains(&Lang(0x07)));
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn double_tap_detection() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Ctrl, at(0)));
+        d.modifier_up(Modifier::Ctrl, at(40));
+        assert!(d.modifier_down(Modifier::Ctrl, at(200)));
+        d.modifier_up(Modifier::Ctrl, at(240));
+        // A third quick tap must not fire again
+        assert!(!d.modifier_down(Modifier::Ctrl, at(300)));
+    }
+
+    #[test]
+    fn double_tap_ignores_chords_and_slow_taps() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+
+        // Ctrl+C breaks the double tap
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Ctrl, at(0)));
+        d.cancel();
+        d.modifier_up(Modifier::Ctrl, at(40));
+        assert!(!d.modifier_down(Modifier::Ctrl, at(150)));
+
+        // Ctrl+Shift chords never look like taps
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Ctrl, at(0)));
+        assert!(!d.modifier_down(Modifier::Shift, at(20)));
+        d.modifier_up(Modifier::Ctrl, at(60));
+        d.modifier_up(Modifier::Shift, at(70));
+        assert!(!d.modifier_down(Modifier::Ctrl, at(120)));
+
+        // Too long between taps
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Alt, at(0)));
+        d.modifier_up(Modifier::Alt, at(50));
+        assert!(!d.modifier_down(Modifier::Alt, at(600)));
+
+        // A long hold is not a tap
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Shift, at(0)));
+        d.modifier_up(Modifier::Shift, at(1000));
+        assert!(!d.modifier_down(Modifier::Shift, at(1100)));
+
+        // Different modifiers are independent
+        let mut d = DoubleTap::default();
+        assert!(!d.modifier_down(Modifier::Ctrl, at(0)));
+        d.modifier_up(Modifier::Ctrl, at(30));
+        assert!(!d.modifier_down(Modifier::Alt, at(100)));
     }
 }

@@ -29,9 +29,11 @@ pub enum CaretSide {
     Right,
 }
 
-/// Hotkeys: "Pause", "Shift+Pause", "Ctrl+Alt+F12", "Win+Scroll Lock"...
+/// Hotkeys: "Pause", "Shift+Pause", "Ctrl+Alt+F12", "Win+Scroll Lock", "DoubleCtrl", "DoubleShift",
+/// "DoubleAlt"...
 /// Modifiers: Ctrl, Alt, Shift, Win. Keys: Pause, Break, ScrollLock, CapsLock, Insert, Delete, Home, End,
-/// PageUp, PageDown, PrintScreen, Menu, Space, Tab, Enter, Esc, arrows, F1-F24, A-Z, 0-9, Grave (`).
+/// PageUp, PageDown, PrintScreen, Menu, Space, Tab, Enter, Esc, arrows, F1-F24, A-Z, 0-9, Grave (`),
+/// Minus, Equals, brackets, Backslash, Semicolon, Quote, Comma, Period, Slash, Plus.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct HotkeysConfig {

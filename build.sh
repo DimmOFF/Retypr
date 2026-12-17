@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Retypr for Linux (X11; the Linux port is still experimental).
+# Build Retypr for Linux (COSMIC Wayland protocol, X11 fallback).
 # Usage: ./build.sh [debug] [--install-deps]
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,15 +17,15 @@ install_deps() {
   if command -v apt-get >/dev/null; then
     sudo apt-get update
     sudo apt-get install -y build-essential pkg-config libx11-dev libxtst-dev libxi-dev \
-      libxkbcommon-dev libxdo-dev libevdev-dev libasound2-dev xkb-switch
+      libxkbcommon-dev libxdo-dev libasound2-dev
   elif command -v dnf >/dev/null; then
     sudo dnf install -y gcc pkgconf-pkg-config libX11-devel libXtst-devel libXi-devel \
-      libxkbcommon-devel libxdo-devel libevdev-devel alsa-lib-devel
+      libxkbcommon-devel libxdo-devel alsa-lib-devel
   elif command -v pacman >/dev/null; then
     sudo pacman -S --needed --noconfirm base-devel pkgconf libx11 libxtst libxi \
-      libxkbcommon xdotool libevdev alsa-lib
+      libxkbcommon xdotool alsa-lib
   else
-    echo "[WARN] Unknown package manager: install the X11, xdo, evdev and ALSA development packages manually."
+    echo "[WARN] Unknown package manager: install the X11, xdo and ALSA development packages manually."
   fi
 }
 
@@ -43,4 +43,4 @@ cp README.md "$OUT/"
 mkdir -p "$OUT/data/sounds"
 cp assets/sounds/* "$OUT/data/sounds/"
 echo "[OK] Built: $OUT/Retypr"
-echo "[HINT] Switching the layout needs xkb-switch (X11). Wayland/evdev would need membership of the 'input' group."
+echo "[HINT] Reading keyboards needs access to /dev/input/event*: use the .deb package (udev rule) or join the 'input' group."

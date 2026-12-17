@@ -1,0 +1,6 @@
+# Allow the user of the active local session to read keyboard event devices.
+# Retypr listens to /dev/input/event* without grabbing the device, so it needs read access.
+ACTION!="remove", KERNEL=="event*", SUBSYSTEM=="input", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+
+# Allow the user of the active local session to create a virtual keyboard for synthetic input.
+ACTION!="remove", KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"

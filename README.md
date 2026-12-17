@@ -3,8 +3,8 @@
 A keyboard layout switcher in the spirit of Punto Switcher: it fixes text typed in the wrong layout, either
 automatically or with hotkeys. Written in Rust.
 
-**Windows and macOS are supported** (macOS support is new in 0.2.0 and has seen far less testing); Linux is
-experimental. See [Platform status](#platform-status).
+**Windows and macOS are supported** (macOS support is new in 0.2.0 and has seen far less testing). Linux has a
+native backend for COSMIC Wayland (with X11 fallback); see [Platform status](#platform-status).
 
 ## Features
 
@@ -39,6 +39,12 @@ Windows may show a SmartScreen warning because the executable is not code-signed
 **macOS:** open the `.dmg`, drag `Retypr.app` to *Applications* and start it (first time: right-click > *Open*).
 Retypr lives in the menu bar and needs two permissions in *System Settings > Privacy & Security*:
 **Accessibility** and **Input Monitoring**. Grant them, then start Retypr again. The tray menu is the menu bar icon.
+
+**Linux:** install the `.deb` (`sudo apt install ./retypr_<version>_amd64.deb`) and run `retypr`. The package installs
+udev rules that give the active session user read access to `/dev/input/event*` and write access to
+`/dev/uinput` (used for synthetic typing on Wayland); if Retypr still reports permission denied, log out and
+back in, or add yourself to the `input` group (`sudo usermod -aG input $USER`).
+Settings live in `~/.config/retypr/config.toml`.
 
 ## Tray icon
 
@@ -94,8 +100,15 @@ Windows uses `PrintScreen`, `ScrollLock` and `Pause`.
 
 Format: modifiers (`Ctrl`, `Alt`, `Shift`, `Win`) plus one key: `Pause`, `Break` (= Ctrl+Pause), `ScrollLock`,
 `CapsLock`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `PrintScreen`, `Menu`, `Space`, `Tab`, `Enter`,
-`Esc`, arrows, `F1`-`F24`, `A`-`Z`, `0`-`9`, `Grave`. For keyboards without a Pause key try
+`Esc`, arrows, `F1`-`F24`, `A`-`Z`, `0`-`9`, `Grave`, `Minus`, `Equals`, `OpenBracket`, `CloseBracket`,
+`Backslash`, `Semicolon`, `Quote`, `Comma`, `Period`, `Slash`, `Plus`. For keyboards without a Pause key try
 `Ctrl+Alt+Space`.
+
+You can also click **Record** in *Settings > Hotkeys* and press the desired combination (`Esc` cancels). To bind a
+double tap of a modifier, either double-tap `Ctrl` / `Shift` / `Alt` / `Win` while recording or choose it from the
+"Or double-tap" list. In `config.toml` this is written as `DoubleCtrl`, `DoubleShift`, `DoubleAlt` or `DoubleWin`
+(`Ctrl+Ctrl`, `Shift+Shift`, etc. are accepted too). A double tap only fires on two quick presses of the modifier
+by itself, so it does not interfere with normal chords like `Ctrl+C`.
 
 ## Per-application rules
 
@@ -152,6 +165,7 @@ You need [Rust](https://rustup.rs). On Windows also the Visual Studio Build Tool
 | Windows | `build.cmd` | `dist\windows-x64\Retypr.exe` |
 | macOS | `./build-macos.sh` | `dist/Retypr-<version>-macos-universal.dmg` |
 | Linux | `./build.sh --install-deps` | `dist/linux-<arch>/Retypr` |
+| Linux (.deb) | `packaging/linux/build-deb.sh` | `dist/retypr_<version>_<arch>.deb` |
 
 `build.cmd` options: `debug` (console window with logs), `run` (start after building), `rebuild` (clean rebuild of the
 crate). The script refreshes file timestamps when sources changed, so Cargo never reuses a stale build.
@@ -170,7 +184,16 @@ The version lives in `Cargo.toml` (and in [CHANGELOG.md](CHANGELOG.md)); bump it
   Known differences: no code signing by default (see `build-macos.sh`), the *Restart as administrator* item does not
   exist, the focused app is detected by polling (up to ~0.25 s delay), and switching the input source depends on the
   system setting *Automatically switch to a document's input source*.
-* **Linux** - X11 only, two layouts, no tray or settings window. Experimental.
+* **Linux** - native backend with a tray icon (StatusNotifierItem, works in the COSMIC panel) and the same
+  egui settings window (`retypr --settings`, opened from the tray). Keyboards are read directly from
+  `/dev/input/event*` (evdev), layouts are taken from the system XKB configuration (on COSMIC: the desktop's own
+  keyboard layout config, so any number of layouts works). Layout switching uses the COSMIC Wayland keyboard-layout
+  protocol and falls back to X11 XKB; on Wayland synthetic input uses a uinput virtual keyboard (X11: enigo),
+  and clipboard conversion uses the clipboard. The `.deb` package installs udev rules that grant the active
+  session user read access to keyboards and write access to `/dev/uinput`. Settings,
+  dictionaries and sounds live in `~/.config/retypr/` (`config.toml`); tray configuration lives there too, and the
+  same hotkeys apply (`Pause`, `Shift+Pause`, `Alt+Pause`). Per-application rules are not available on Linux yet
+  (the focused app is not detected).
 
 ## Troubleshooting
 
