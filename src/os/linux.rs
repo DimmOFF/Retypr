@@ -22,9 +22,9 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
     },
     thread::sleep,
     time::{Duration, Instant},
@@ -56,6 +56,15 @@ use wayland_client::{
 static CURRENT_GROUP: AtomicU32 = AtomicU32::new(0);
 static PHYS_MODS: AtomicU32 = AtomicU32::new(0);
 static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Set when an action is about to replace text. The input loop grabs the physical keyboard(s)
+/// before the next key event, so nothing the user types can land in the middle of the synthetic
+/// erase/retype sequence.
+static CAPTURE_PRE_REQUEST: AtomicBool = AtomicBool::new(false);
+/// True while physical key events are being collected for replay after a replacement.
+static CAPTURE_BUFFERING: AtomicBool = AtomicBool::new(false);
+/// Write end of the self-pipe that wakes the input loop when a worker requests/ends a capture.
+static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
 // ───────────────────────── XKB configuration ─────────────────────────
 
@@ -1244,7 +1253,8 @@ impl UInputKeyboard {
         sleep(Duration::from_millis(120));
     }
 
-    fn write_event(&self, type_: u16, code: u16, value: i32) -> Result<()> {
+    /// Append one raw event to a batch (see `send_batch`).
+    fn push_event(out: &mut Vec<u8>, type_: u16, code: u16, value: i32) {
         let event = UInputEvent {
             time: libc::timeval { tv_sec: 0, tv_usec: 0 },
             type_,
@@ -1257,14 +1267,30 @@ impl UInputKeyboard {
                 std::mem::size_of::<UInputEvent>(),
             )
         };
+        out.extend_from_slice(bytes);
+    }
+
+    /// Append a press or release together with its `SYN_REPORT`.
+    fn push_key(out: &mut Vec<u8>, code: u16, down: bool) {
+        Self::push_event(out, EV_KEY, code, i32::from(down));
+        Self::push_event(out, EV_SYN, 0, 0);
+    }
+
+    /// Write a whole key sequence in ONE write. The kernel queues these events together, so the
+    /// compositor receives them as an uninterrupted burst and a physical key cannot land in the
+    /// middle of it. Writing every key separately (with a pause) left a window of tens of
+    /// milliseconds in which fast typing got interleaved with the replacement; this is the same
+    /// "one atomic batch" behaviour that `SendInput` gives the Windows backend.
+    fn send_batch(&self, events: &[u8]) -> Result<()> {
         (&self.file)
-            .write_all(bytes)
+            .write_all(events)
             .map_err(|e| anyhow!("uinput write failed: {e}"))
     }
 
     fn key_event(&self, code: u16, down: bool) -> Result<()> {
-        self.write_event(EV_KEY, code, i32::from(down))?;
-        self.write_event(EV_SYN, 0, 0)?;
+        let mut bytes = Vec::with_capacity(2 * std::mem::size_of::<UInputEvent>());
+        Self::push_key(&mut bytes, code, down);
+        self.send_batch(&bytes)?;
         sleep(Duration::from_millis(2));
         Ok(())
     }
@@ -1272,12 +1298,6 @@ impl UInputKeyboard {
     fn click(&self, code: u16) -> Result<()> {
         self.key_event(code, true)?;
         self.key_event(code, false)
-    }
-
-    fn chord(&self, modifier: u16, key: u16) -> Result<()> {
-        self.key_event(modifier, true)?;
-        self.click(key)?;
-        self.key_event(modifier, false)
     }
 }
 
@@ -1332,16 +1352,19 @@ fn layout_for_text(text: &str) -> Option<LayoutId> {
         .find(|&l| layout_types_text(l, text))
 }
 
-fn uinput_type_text(kb: &UInputKeyboard, text: &str, layout: LayoutId) -> Result<()> {
+/// Append the key presses that type `text` in `layout` to a uinput batch.
+fn uinput_type_text(out: &mut Vec<u8>, text: &str, layout: LayoutId) {
     for c in text.chars() {
         match c {
             '\r' => continue,
             '\n' => {
-                kb.click(KEY_ENTER)?;
+                UInputKeyboard::push_key(out, KEY_ENTER, true);
+                UInputKeyboard::push_key(out, KEY_ENTER, false);
                 continue;
             }
             '\t' => {
-                kb.click(KEY_TAB)?;
+                UInputKeyboard::push_key(out, KEY_TAB, true);
+                UInputKeyboard::push_key(out, KEY_TAB, false);
                 continue;
             }
             _ => {}
@@ -1353,20 +1376,20 @@ fn uinput_type_text(kb: &UInputKeyboard, text: &str, layout: LayoutId) -> Result
         let shift = level & 1 != 0;
         let altgr = level & 2 != 0;
         if altgr {
-            kb.key_event(KEY_RIGHTALT, true)?;
+            UInputKeyboard::push_key(out, KEY_RIGHTALT, true);
         }
         if shift {
-            kb.key_event(KEY_LEFTSHIFT, true)?;
+            UInputKeyboard::push_key(out, KEY_LEFTSHIFT, true);
         }
-        kb.click(code)?;
+        UInputKeyboard::push_key(out, code, true);
+        UInputKeyboard::push_key(out, code, false);
         if shift {
-            kb.key_event(KEY_LEFTSHIFT, false)?;
+            UInputKeyboard::push_key(out, KEY_LEFTSHIFT, false);
         }
         if altgr {
-            kb.key_event(KEY_RIGHTALT, false)?;
+            UInputKeyboard::push_key(out, KEY_RIGHTALT, false);
         }
     }
-    Ok(())
 }
 
 /// Layout with Latin c/v on the plain level, for Ctrl+C / Ctrl+V shortcuts.
@@ -1386,7 +1409,13 @@ fn uinput_shortcut_chord(kb: &UInputKeyboard, modifier: u16, c: char, layout: La
         })
         .ok_or_else(|| anyhow!("no key position for {c:?} in layout {layout}"))?;
     let _ = layout;
-    kb.chord(modifier, code)
+    // One batch, so the chord cannot be split by a physical key or modifier.
+    let mut batch = Vec::with_capacity(4 * 2 * std::mem::size_of::<UInputEvent>());
+    UInputKeyboard::push_key(&mut batch, modifier, true);
+    UInputKeyboard::push_key(&mut batch, code, true);
+    UInputKeyboard::push_key(&mut batch, code, false);
+    UInputKeyboard::push_key(&mut batch, modifier, false);
+    kb.send_batch(&batch)
 }
 
 fn wait_physical_mods_released(max: Duration) {
@@ -1412,23 +1441,33 @@ pub fn replace_typed(erase: usize, text: &str, to: Option<LayoutId>) -> Result<(
     // A hotkey like Shift+Pause is still held for a few ms; don't let the held modifier affect the
     // synthetic backspaces/characters.
     wait_physical_mods_released(Duration::from_millis(300));
+    if wayland_session() {
+        // From here on, physical keys are buffered by the input loop instead of reaching the
+        // application in the middle of the erase/switch/retype sequence.
+        capture_start();
+    }
     // Let the key that triggered the conversion (Space for auto-switching, or the hotkey itself) be
-    // processed by the focused application before we erase and retype the word.
-    sleep(Duration::from_millis(5));
+    // processed by the focused application before we erase and retype the word. Keep this tiny.
+    sleep(Duration::from_millis(1));
     if wayland_session() {
         with_uinput(|kb| {
+            // Release the keys that are still physically held. The application already saw their
+            // key-down; without this release the synthetic press of the same keycode (the rolled
+            // first letter of the next word) is ignored as an auto-repeat. This is done in the same
+            // atomic batch as the backspaces.
+            let held = capture_preheld();
+            let mut batch =
+                Vec::with_capacity((held.len() + erase * 2) * std::mem::size_of::<UInputEvent>());
+            for code in held {
+                UInputKeyboard::push_key(&mut batch, code, false);
+            }
             for _ in 0..erase {
-                kb.click(KEY_BACKSPACE)?;
+                UInputKeyboard::push_key(&mut batch, KEY_BACKSPACE, true);
+                UInputKeyboard::push_key(&mut batch, KEY_BACKSPACE, false);
             }
-            // On Wayland the corrected text is typed with real keycodes, so the target layout must be
-            // active before typing. The uinput keyboard is a normal device and does not disturb it.
-            if let Some(target) = to {
-                if let Err(e) = switch_to(target) {
-                    log::warn!("layout switch failed: {e:#}");
-                } else {
-                    sleep(Duration::from_millis(12));
-                }
-            }
+            kb.send_batch(&batch)?;
+            capture_mark_preheld_reset();
+
             let cur = current_layout();
             let (layout, restore) = match to {
                 Some(target) => (target, None),
@@ -1439,15 +1478,22 @@ pub fn replace_typed(erase: usize, text: &str, to: Option<LayoutId>) -> Result<(
                 },
             };
             if layout != cur {
-                // App in `no_layout_switch_apps`: type the converted text in the matching layout,
-                // then put the user's layout back.
+                // Target layout for the corrected text (or, in `no_layout_switch_apps`, a temporary
+                // matching layout with the user's layout restored afterwards).
                 if let Err(e) = switch_to(layout) {
-                    log::warn!("temporary layout switch failed: {e:#}");
+                    log::warn!("layout switch failed: {e:#}");
                 } else {
+                    // The compositor has acknowledged the group change; give its input state a
+                    // moment to pick the new group up before keycodes are resolved through it.
                     sleep(Duration::from_millis(12));
                 }
             }
-            let typed = uinput_type_text(kb, text, layout);
+            // Type the corrected word in ONE write as well, so the user's next keystrokes can only
+            // land before or after it - never inside it. (On Windows a single SendInput call gives
+            // the same guarantee.)
+            let mut batch = Vec::with_capacity(text.len() * 4 * std::mem::size_of::<UInputEvent>());
+            uinput_type_text(&mut batch, text, layout);
+            let typed = kb.send_batch(&batch);
             if let Some(orig) = restore {
                 if let Err(e) = switch_to(orig) {
                     log::warn!("layout restore failed: {e:#}");
@@ -1642,6 +1688,221 @@ struct Device {
     file: File,
     buf: Vec<u8>,
     pressed: HashSet<u16>,
+}
+
+// ───────────────────────── temporary keyboard capture ─────────────────────────
+
+const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
+
+#[derive(Clone)]
+struct BufferedKey {
+    dev: String,
+    code: u16,
+    value: i32,
+    /// False for an event generated just before the grab: the compositor already received it, so
+    /// it must update our state but must not be sent through uinput again.
+    replay: bool,
+}
+
+#[derive(Default)]
+struct CaptureState {
+    /// A worker is waiting for the input loop to grab the devices.
+    start_req: bool,
+    /// The current replacement owns the capture (it may have been grabbed early).
+    accepted: bool,
+    grabbed: bool,
+    /// A worker has finished replacing and waits for the buffered keys to be replayed.
+    release_req: bool,
+    /// Keys that were already held down when the capture began. Their key state in the focused
+    /// application is reset before the synthetic text is typed, and their captured key-up is not
+    /// sent a second time.
+    preheld: Vec<u16>,
+    preheld_reset: bool,
+    /// Monotonic time of the grab. Events generated before it were also delivered to the
+    /// compositor; only events after it are exclusively ours and must be replayed.
+    grabbed_at_ns: u128,
+    buffered: Vec<BufferedKey>,
+}
+
+fn capture_shared() -> &'static (Mutex<CaptureState>, Condvar) {
+    static CAPTURE: OnceLock<(Mutex<CaptureState>, Condvar)> = OnceLock::new();
+    CAPTURE.get_or_init(|| (Mutex::new(CaptureState::default()), Condvar::new()))
+}
+
+fn wake_input_loop() {
+    let fd = WAKE_WRITE.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+fn monotonic_ns() -> u128 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe {
+        let _ = libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec.max(0) as u128) * 1_000_000_000 + (ts.tv_nsec.max(0) as u128)
+}
+
+fn event_ns(ev: &InputEvent) -> u128 {
+    (ev.tv_sec.max(0) as u128) * 1_000_000_000 + (ev.tv_usec.max(0) as u128) * 1_000
+}
+
+fn is_typing_key(code: u16, value: i32) -> bool {
+    (0..=2).contains(&value) && !(0x100..=0x15f).contains(&code)
+}
+
+/// Ask the input loop to grab the physical keyboard(s) as soon as possible. Called while the
+/// action is still handled in the input loop (before the worker thread starts), so the next key
+/// event is already captured instead of reaching the application in the middle of the replacement.
+pub fn prepare_input_capture() {
+    // A held modifier means a hotkey is still being released (and the replacement has to wait for
+    // it anyway); let the worker request the capture after that instead.
+    if wayland_session() && PHYS_MODS.load(Ordering::SeqCst) == 0 {
+        CAPTURE_PRE_REQUEST.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Grab the physical devices and start buffering their events. Returns true if the grab succeeded.
+fn begin_capture(devs: &mut [Device]) -> bool {
+    let (shared, cv) = capture_shared();
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if st.accepted {
+        return st.grabbed;
+    }
+    if !wayland_session() || devs.is_empty() {
+        return false;
+    }
+
+    let before = monotonic_ns();
+    let mut grabbed = 0usize;
+    for d in devs.iter() {
+        let r = unsafe { libc::ioctl(d.file.as_raw_fd(), EVIOCGRAB, 1) };
+        if r < 0 {
+            log::warn!("cannot grab {}: {}", d.name, std::io::Error::last_os_error());
+            break;
+        }
+        grabbed += 1;
+    }
+    if grabbed != devs.len() {
+        for d in devs.iter().take(grabbed) {
+            unsafe {
+                let _ = libc::ioctl(d.file.as_raw_fd(), EVIOCGRAB, 0);
+            }
+        }
+        st.accepted = true;
+        st.grabbed = false;
+        st.start_req = false;
+        cv.notify_all();
+        return false;
+    }
+
+    let mut preheld = Vec::new();
+    for d in devs.iter() {
+        for &code in &d.pressed {
+            if !preheld.contains(&code) {
+                preheld.push(code);
+            }
+        }
+    }
+    st.preheld = preheld;
+    st.preheld_reset = false;
+    st.grabbed_at_ns = before;
+    st.buffered.clear();
+    st.accepted = true;
+    st.grabbed = true;
+    st.start_req = false;
+    CAPTURE_BUFFERING.store(true, Ordering::SeqCst);
+    cv.notify_all();
+    true
+}
+
+/// Worker side: wait until the input loop has grabbed the devices.
+fn capture_start() -> bool {
+    if !wayland_session() {
+        return false;
+    }
+    let (shared, cv) = capture_shared();
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if st.accepted {
+        return st.grabbed;
+    }
+    st.start_req = true;
+    drop(st);
+    wake_input_loop();
+
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    while !st.accepted {
+        let now = Instant::now();
+        if now >= deadline {
+            st.start_req = false;
+            return false;
+        }
+        let (guard, timeout) = cv.wait_timeout(st, deadline - now).unwrap_or_else(|p| p.into_inner());
+        st = guard;
+        if timeout.timed_out() && !st.accepted {
+            st.start_req = false;
+            return false;
+        }
+    }
+    st.grabbed
+}
+
+fn capture_preheld() -> Vec<u16> {
+    let (shared, _) = capture_shared();
+    shared.lock().unwrap_or_else(|p| p.into_inner()).preheld.clone()
+}
+
+fn capture_mark_preheld_reset() {
+    let (shared, _) = capture_shared();
+    shared.lock().unwrap_or_else(|p| p.into_inner()).preheld_reset = true;
+}
+
+/// Worker side: after the synthetic text has been sent, let the input loop replay everything the
+/// user typed meanwhile. The engine is no longer busy at this point, so replayed events update its
+/// word state in the same order the application receives them.
+pub fn finish_input_capture() {
+    let (shared, cv) = capture_shared();
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    if !st.accepted {
+        return;
+    }
+    if st.grabbed {
+        st.release_req = true;
+        drop(st);
+        wake_input_loop();
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while st.accepted {
+            let now = Instant::now();
+            if now >= deadline {
+                // The input loop is stuck; never leave the keyboard grabbed.
+                CAPTURE_BUFFERING.store(false, Ordering::SeqCst);
+                st.accepted = false;
+                st.grabbed = false;
+                st.start_req = false;
+                st.release_req = false;
+                st.preheld.clear();
+                st.buffered.clear();
+                cv.notify_all();
+                return;
+            }
+            let (guard, _) = cv.wait_timeout(st, deadline - now).unwrap_or_else(|p| p.into_inner());
+            st = guard;
+        }
+    } else {
+        st.accepted = false;
+        st.start_req = false;
+        st.release_req = false;
+        st.buffered.clear();
+        CAPTURE_BUFFERING.store(false, Ordering::SeqCst);
+        cv.notify_all();
+    }
 }
 
 const EV_KEY: u16 = 1;
@@ -1887,6 +2148,13 @@ fn scan_for_new_devices(devs: &mut Vec<Device>, denied_seen: &mut HashSet<String
         if !capable {
             continue;
         }
+        // Event timestamps must use the same clock as `monotonic_ns()`, so the input loop can
+        // tell events generated before the grab (already sent to the compositor) from events
+        // generated while the device is grabbed (only we see them, and they must be replayed).
+        let clock = libc::CLOCK_MONOTONIC as libc::c_uint;
+        unsafe {
+            let _ = libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &clock);
+        }
         log::info!("keyboard device: {name}");
         devs.push(Device { name, path, file, buf: Vec::new(), pressed: HashSet::new() });
     }
@@ -1938,6 +2206,22 @@ fn dispatch_input_event<F: Fn(KeyEvent) -> bool>(
     // Mouse buttons on composite devices are irrelevant for typing.
     if (0x100..=0x15f).contains(&code) {
         return true;
+    }
+    if CAPTURE_BUFFERING.load(Ordering::SeqCst) {
+        let (shared, _) = capture_shared();
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        // Events generated before the grab were also delivered to the compositor: they are
+        // already on screen and must not be replayed. Only events produced while the device was
+        // grabbed are exclusively ours.
+        if st.grabbed && event_ns(ev) + 1_000 >= st.grabbed_at_ns {
+            st.buffered.push(BufferedKey {
+                dev: devs[idx].name.clone(),
+                code,
+                value: ev.value,
+                replay: true,
+            });
+            return true;
+        }
     }
     sync_xkb_group(state, last_group);
     let kc_raw = code as u32 + 8;
@@ -2057,7 +2341,12 @@ fn read_device<F: Fn(KeyEvent) -> bool>(
             }
         }
         for ev in &events {
-            if !dispatch_input_event(devs, idx, ev, state, xkb_min, xkb_max, last_group, mod_counts, handler) {
+            let alive =
+                dispatch_input_event(devs, idx, ev, state, xkb_min, xkb_max, last_group, mod_counts, handler);
+            if CAPTURE_PRE_REQUEST.swap(false, Ordering::SeqCst) {
+                begin_capture(devs);
+            }
+            if !alive {
                 return false;
             }
         }
@@ -2066,6 +2355,161 @@ fn read_device<F: Fn(KeyEvent) -> bool>(
 }
 
 // ───────────────────────── main loop ─────────────────────────
+
+/// Read everything currently available from the grabbed devices without dispatching it. Used while
+/// releasing a capture, so the events stay in the buffer until they have been replayed in order.
+fn drain_capture_keys(devs: &mut [Device]) {
+    let mut raw = [0u8; 4096];
+    let mut found: Vec<(String, u16, i32, u128)> = Vec::new();
+    for dev in devs.iter_mut() {
+        loop {
+            let n = match dev.file.read(&mut raw) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            dev.buf.extend_from_slice(&raw[..n]);
+            let size = std::mem::size_of::<InputEvent>();
+            let mut off = 0usize;
+            while dev.buf.len() - off >= size {
+                let ev = unsafe {
+                    std::ptr::read_unaligned(dev.buf[off..].as_ptr().cast::<InputEvent>())
+                };
+                off += size;
+                if ev.type_ == EV_KEY && is_typing_key(ev.code, ev.value) {
+                    found.push((dev.name.clone(), ev.code, ev.value, event_ns(&ev)));
+                }
+            }
+            if off > 0 {
+                dev.buf.drain(..off);
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let (shared, _) = capture_shared();
+    let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let grabbed_at = st.grabbed_at_ns;
+    for (dev, code, value, ns) in found {
+        st.buffered.push(BufferedKey { dev, code, value, replay: ns + 1_000 >= grabbed_at });
+    }
+}
+
+/// Decide whether a buffered physical key event still has to be sent to the application.
+/// Pre-grab events were already delivered to the compositor. A key that was held when the capture
+/// began was explicitly released before typing the replacement, so its physical key-up must not
+/// be sent a second time.
+fn should_forward_replay(
+    raw: &BufferedKey,
+    preheld_reset: bool,
+    preheld_remaining: &mut HashSet<u16>,
+) -> bool {
+    if !raw.replay {
+        return false;
+    }
+    if preheld_reset && raw.value == 0 && preheld_remaining.remove(&raw.code) {
+        return false;
+    }
+    true
+}
+
+/// Replay everything the user typed while the replacement was running, then ungrab the devices.
+/// The uinput events are sent first (still grabbed, so no new physical event can overtake them);
+/// after the ungrab the same events are fed to the engine in the same order.
+fn release_capture<F: Fn(KeyEvent) -> bool>(
+    devs: &mut [Device],
+    state: &mut xkb::State,
+    xkb_min: u32,
+    xkb_max: u32,
+    last_group: &mut u32,
+    mod_counts: &mut [u32; 4],
+    handler: &F,
+) {
+    let (shared, cv) = capture_shared();
+    let (preheld_reset, mut preheld_remaining): (bool, HashSet<u16>) = {
+        let st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        (st.preheld_reset, st.preheld.iter().copied().collect())
+    };
+
+    let mut replay_events: Vec<BufferedKey> = Vec::new();
+    loop {
+        let batch = {
+            let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut st.buffered)
+        };
+        if !batch.is_empty() {
+            let mut out = Vec::new();
+            for raw in batch {
+                if should_forward_replay(&raw, preheld_reset, &mut preheld_remaining) {
+                    UInputKeyboard::push_event(&mut out, EV_KEY, raw.code, raw.value);
+                    UInputKeyboard::push_event(&mut out, EV_SYN, 0, 0);
+                }
+                replay_events.push(raw);
+            }
+            if !out.is_empty() {
+                if let Err(e) = with_uinput(|kb| kb.send_batch(&out)) {
+                    log::warn!("replaying buffered keystrokes failed: {e:#}");
+                }
+            }
+        }
+
+        drain_capture_keys(devs);
+        let empty = {
+            let st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.buffered.is_empty()
+        };
+        if empty {
+            // Give the compositor a moment to consume the synthetic uinput events before the
+            // physical devices are released, so a key pressed right after the ungrab cannot be
+            // processed before the replacement we just sent.
+            sleep(Duration::from_millis(2));
+            drain_capture_keys(devs);
+            let still_empty = {
+                let st = shared.lock().unwrap_or_else(|p| p.into_inner());
+                st.buffered.is_empty()
+            };
+            if still_empty {
+                break;
+            }
+        }
+    }
+
+    for d in devs.iter() {
+        unsafe {
+            let _ = libc::ioctl(d.file.as_raw_fd(), EVIOCGRAB, 0);
+        }
+    }
+    CAPTURE_BUFFERING.store(false, Ordering::SeqCst);
+    {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        st.accepted = false;
+        st.grabbed = false;
+        st.start_req = false;
+        st.release_req = false;
+        st.preheld.clear();
+        st.preheld_reset = false;
+        st.buffered.clear();
+        cv.notify_all();
+    }
+
+    // Feed the same events to the engine. The application has already received them through
+    // uinput; updating the word buffer here keeps the next correction in sync with the screen.
+    for raw in replay_events {
+        if let Some(idx) = devs.iter().position(|d| d.name == raw.dev) {
+            let ev = InputEvent {
+                tv_sec: 0,
+                tv_usec: 0,
+                type_: EV_KEY,
+                code: raw.code,
+                value: raw.value,
+            };
+            dispatch_input_event(devs, idx, &ev, state, xkb_min, xkb_max, last_group, mod_counts, handler);
+        }
+    }
+}
 
 pub fn run<F, I>(handler: F, init: I, tick: fn(), on_exit: fn()) -> Result<()>
 where
@@ -2133,16 +2577,82 @@ where
         model().layouts.join(",")
     );
 
+    // Self-pipe: workers use it to wake the input loop for capture start/release. Without it the
+    // 150 ms poll timeout would make every correction wait needlessly.
+    let mut wake = [0i32; 2];
+    let wake_ok = unsafe { libc::pipe2(wake.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0;
+    let wake_read = if wake_ok {
+        WAKE_WRITE.store(wake[1], Ordering::SeqCst);
+        wake[0]
+    } else {
+        log::warn!("could not create the input wake pipe: {}", std::io::Error::last_os_error());
+        -1
+    };
+
     loop {
         if QUIT.load(Ordering::SeqCst) {
             on_exit();
+            if wake_ok {
+                WAKE_WRITE.store(-1, Ordering::SeqCst);
+                unsafe {
+                    libc::close(wake[0]);
+                    libc::close(wake[1]);
+                }
+            }
             return Ok(());
         }
         refresh_x11_group();
+
+        if wake_read >= 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(wake_read, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+
+        let release = {
+            let (shared, _) = capture_shared();
+            let st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            st.release_req && st.accepted && st.grabbed
+        };
+        if release {
+            release_capture(
+                &mut devs,
+                &mut xkb_state,
+                xkb_min,
+                xkb_max,
+                &mut last_group,
+                &mut mod_counts,
+                &handler,
+            );
+            tick();
+            continue;
+        }
+
+        let start = {
+            let (shared, _) = capture_shared();
+            let st = shared.lock().unwrap_or_else(|p| p.into_inner());
+            if st.accepted {
+                CAPTURE_PRE_REQUEST.store(false, Ordering::SeqCst);
+                false
+            } else {
+                st.start_req || CAPTURE_PRE_REQUEST.swap(false, Ordering::SeqCst)
+            }
+        };
+        if start {
+            begin_capture(&mut devs);
+        }
+
         let mut fds: Vec<libc::pollfd> = devs
             .iter()
             .map(|d| libc::pollfd { fd: d.file.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
+        if wake_read >= 0 {
+            fds.push(libc::pollfd { fd: wake_read, events: libc::POLLIN, revents: 0 });
+        }
         let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 150) };
         if r < 0 {
             let e = std::io::Error::last_os_error();
@@ -2153,7 +2663,7 @@ where
         }
         let mut remove: Vec<usize> = Vec::new();
         if r > 0 {
-            for (i, pfd) in fds.iter().enumerate() {
+            for (i, pfd) in fds.iter().enumerate().take(devs.len()) {
                 if pfd.revents == 0 {
                     continue;
                 }
@@ -2289,6 +2799,29 @@ mod tests {
     }
 
     #[test]
+    fn uinput_batch_is_one_contiguous_buffer() {
+        // Every key (press/release) is serialized as EV_KEY + SYN_REPORT into the same buffer, so
+        // the whole sequence can be written to /dev/uinput in a single write().
+        let ev = std::mem::size_of::<UInputEvent>();
+        let mut out = Vec::new();
+        UInputKeyboard::push_key(&mut out, KEY_BACKSPACE, true);
+        UInputKeyboard::push_key(&mut out, KEY_BACKSPACE, false);
+        UInputKeyboard::push_key(&mut out, KEY_TAB, true);
+        assert_eq!(out.len(), 6 * ev);
+        let read = |i: usize| -> (u16, u16, i32) {
+            let off = i * ev;
+            let e = unsafe { std::ptr::read_unaligned(out.as_ptr().add(off).cast::<UInputEvent>()) };
+            (e.type_, e.code, e.value)
+        };
+        assert_eq!(read(0), (EV_KEY, KEY_BACKSPACE, 1));
+        assert_eq!(read(1), (EV_SYN, 0, 0));
+        assert_eq!(read(2), (EV_KEY, KEY_BACKSPACE, 0));
+        assert_eq!(read(3), (EV_SYN, 0, 0));
+        assert_eq!(read(4), (EV_KEY, KEY_TAB, 1));
+        assert_eq!(read(5), (EV_SYN, 0, 0));
+    }
+
+    #[test]
     fn evdev_key_names_and_classes() {
         assert_eq!(key_name(119), "pause");
         assert_eq!(key_name(411), "break");
@@ -2335,6 +2868,10 @@ mod tests {
         assert_eq!(m.typing[1].get(&' '), Some(&(57, 0)));
         assert_eq!(m.typing[1].get(&'ф'), Some(&(30, 0)));
         assert_eq!(m.typing[1].get(&'Ф'), Some(&(30, 1)));
+        assert_eq!(m.typing[1].get(&'ч'), Some(&(45, 0)));
+        assert_eq!(m.typing[1].get(&'Ч'), Some(&(45, 1)));
+        assert_eq!(m.typing[1].get(&'ё'), Some(&(41, 0)));
+        assert_eq!(m.typing[1].get(&'Ё'), Some(&(41, 1)));
         assert!(!m.typing[0].contains_key(&'ф'));
         assert!(!m.typing[1].contains_key(&'a'));
     }
@@ -2364,5 +2901,33 @@ mod tests {
         let dep = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
         state.update_mask(dep, 0, 0, 0, 0, 0);
         assert_eq!(state.key_get_utf8(a), "a");
+    }
+
+    #[test]
+    fn replay_skips_pre_grab_events_and_reset_keyups() {
+        let mut preheld: HashSet<u16> = [45].into_iter().collect();
+        let pre = BufferedKey { dev: "event0".into(), code: 45, value: 0, replay: false };
+        assert!(!should_forward_replay(&pre, true, &mut preheld));
+        assert_eq!(preheld, [45].into_iter().collect());
+
+        let held_up = BufferedKey { dev: "event0".into(), code: 45, value: 0, replay: true };
+        assert!(!should_forward_replay(&held_up, true, &mut preheld));
+        assert!(preheld.is_empty());
+
+        let again = BufferedKey { dev: "event0".into(), code: 45, value: 1, replay: true };
+        assert!(should_forward_replay(&again, true, &mut preheld));
+
+        // Without the reset batch (replacement failed before sending it), the key-up is replayed.
+        let mut preheld: HashSet<u16> = [45].into_iter().collect();
+        assert!(should_forward_replay(&held_up, false, &mut preheld));
+    }
+
+    #[test]
+    fn typing_key_filter_ignores_mouse_and_non_key_values() {
+        assert!(is_typing_key(45, 1));
+        assert!(is_typing_key(45, 0));
+        assert!(is_typing_key(45, 2));
+        assert!(!is_typing_key(0x110, 1)); // mouse button
+        assert!(!is_typing_key(45, 3));
     }
 }

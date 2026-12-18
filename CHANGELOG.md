@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.5
+* Fix the first letter of the next word disappearing after automatic correction during fast typing on
+  Linux/Wayland (e.g. `грузиться ёрный экран` instead of `грузиться чёрный экран`): the rolled key was
+  still held down, so the compositor treated the synthetic press of the same keycode as an auto-repeat
+  and dropped it. The keys held when a replacement starts are now released before the synthetic text is
+  typed.
+* Make Linux/Wayland correction atomic against fast typing by temporarily grabbing the physical
+  keyboard during the replacement (`EVIOCGRAB`) and replaying keys typed meanwhile in order after the
+  corrected text is inserted; unlike Windows `SendInput`, physical and virtual devices are separate
+  event streams, so without this a keystroke could interleave with or overtake the replacement.
+
+## 0.4.4
+* Fix automatic correction being skipped completely when typing fast: pressing the first key of the next
+  word before releasing Space reset the pending word (`auto_pending` was cleared), so on Space release
+  there was nothing left to correct. Characters typed before Space is released are now remembered and the
+  pending correction erases and retypes them together with the word (converted to the target layout), so
+  the next word is not lost and appears in the right order.
+* Restore the 12 ms pause after the compositor acknowledges a layout change before typing keycodes;
+  the shortened 2 ms pause could type the converted word in the old layout, making it look untranslated.
+
+## 0.4.3
+* Fix fast typing interleaving with automatic correction on Linux/Wayland: the corrected word could be
+  inserted into the middle of the next word. Synthetic keystrokes were written to `/dev/uinput` one by
+  one with a 2 ms pause per key (tens of milliseconds for a word), so keys typed by the user landed in
+  between them. The backspaces, the corrected text (and clipboard shortcuts) are now serialized into a
+  single buffer and written in one call, giving the same "atomic batch" behaviour as `SendInput` on
+  Windows: the user's next keystrokes can only land before or after the replacement, never inside it.
+  The post-switch layout delay is also reduced.
+
 ## 0.4.2
 * Fix the missing trailing space when auto-correcting **English → Russian**. The synthetic typing map only
   contained keys that xkbcommon reports for every layout group; keys defined in just one group (Space, digits)

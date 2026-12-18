@@ -151,6 +151,10 @@ pub struct Engine {
     /// Auto-switching is waiting for the Space release: typing the corrected word while the physical
     /// Space is still held makes the compositor/app drop the synthetic trailing space as a duplicate.
     auto_pending: bool,
+    /// Characters the user typed after that Space went down but before it was released (fast typing
+    /// rollover). They are on screen after the word and its space, so the pending correction must
+    /// erase and retype them too instead of cancelling.
+    auto_rolled: Vec<char>,
     cycle: Option<Cycle>,
     sel: Arc<Mutex<Option<SelCycle>>>,
     shift: bool,
@@ -167,16 +171,38 @@ where
     busy.store(true, Ordering::SeqCst);
     let b = busy.clone();
     thread::spawn(move || {
-        if let Err(e) = f() {
-            log::error!("action failed: {e:#}");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        match result {
+            Ok(Err(e)) => log::error!("action failed: {e:#}"),
+            Err(_) => log::error!("action panicked"),
+            Ok(Ok(())) => {}
         }
-        thread::sleep(Duration::from_millis(30));
-        b.store(false, Ordering::SeqCst);
+        // On Linux the physical keyboard stays captured until the input loop has replayed the
+        // keys typed during the replacement. Those replayed events must update the engine, so it
+        // has to accept them right now (no busy tail).
+        #[cfg(target_os = "linux")]
+        {
+            b.store(false, Ordering::SeqCst);
+            os::finish_input_capture();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            thread::sleep(Duration::from_millis(30));
+            b.store(false, Ordering::SeqCst);
+        }
     });
 }
 
 fn parse_disabled(cfg: &Config) -> HashSet<Lang> {
     cfg.disabled_languages.iter().filter_map(|c| Lang::from_code(c)).collect()
+}
+
+/// Split on-screen text into the current/last word and the trailing spaces after it.
+fn split_word_tail(text: &str) -> (Vec<char>, String) {
+    let trimmed = text.trim_end_matches(' ');
+    let tail = text[trimmed.len()..].to_string();
+    let last = trimmed.rsplit(' ').next().unwrap_or("");
+    (last.chars().collect(), tail)
 }
 
 impl Engine {
@@ -215,6 +241,7 @@ impl Engine {
             word: vec![],
             tail: String::new(),
             auto_pending: false,
+            auto_rolled: Vec::new(),
             cycle: None,
             sel: Arc::new(Mutex::new(None)),
             shift: false,
@@ -228,6 +255,7 @@ impl Engine {
         self.word.clear();
         self.tail.clear();
         self.auto_pending = false;
+        self.auto_rolled.clear();
         self.cycle = None;
         if let Ok(mut g) = self.sel.try_lock() {
             *g = None;
@@ -372,8 +400,15 @@ impl Engine {
         // Space press sent while the physical one is down is treated as a duplicate and dropped,
         // which used to make the corrected word lose its trailing space.
         if ev.key == K::Space && !ev.down {
-            if std::mem::take(&mut self.auto_pending) && !self.busy.load(Ordering::SeqCst) {
-                self.try_auto();
+            if std::mem::take(&mut self.auto_pending) {
+                let rolled = std::mem::take(&mut self.auto_rolled);
+                if self.busy.load(Ordering::SeqCst) {
+                    self.fold_rolled(rolled);
+                } else {
+                    self.try_auto(rolled);
+                }
+            } else {
+                self.auto_rolled.clear();
             }
             return false;
         }
@@ -391,10 +426,22 @@ impl Engine {
         match ev.key {
             K::Backspace => {
                 self.cycle = None;
-                if !self.tail.is_empty() { self.tail.pop(); } else { self.word.pop(); }
+                if self.auto_pending && !self.auto_rolled.is_empty() {
+                    self.auto_rolled.pop();
+                } else if !self.tail.is_empty() {
+                    self.tail.pop();
+                    if self.tail.is_empty() {
+                        self.auto_pending = false;
+                    }
+                } else {
+                    self.word.pop();
+                }
             }
             K::Space => {
-                if !self.word.is_empty() {
+                if self.auto_pending && !self.auto_rolled.is_empty() {
+                    // An extra space after the rolled characters: keep their screen order.
+                    self.auto_rolled.push(' ');
+                } else if !self.word.is_empty() {
                     self.tail.push(' ');
                     if state::auto() && self.mode == AppMode::Normal && self.tail.len() == 1 {
                         self.auto_pending = true;
@@ -403,9 +450,16 @@ impl Engine {
             }
             K::Char => {
                 if !ev.text.is_empty() && ev.text.chars().all(|c| !c.is_control()) {
-                    if !self.tail.is_empty() { self.reset(); }
-                    self.cycle = None;
-                    self.word.extend(ev.text.chars());
+                    if self.auto_pending {
+                        // Fast typing: the next word started before Space was released. Keep the
+                        // pending correction and remember these characters; it will erase and retype
+                        // them together with the word.
+                        self.auto_rolled.extend(ev.text.chars());
+                    } else {
+                        if !self.tail.is_empty() { self.reset(); }
+                        self.cycle = None;
+                        self.word.extend(ev.text.chars());
+                    }
                 }
             }
             _ => {}
@@ -415,13 +469,19 @@ impl Engine {
 
     /// Auto-switching: the word has just been finished with a space.
     /// Among the installed layouts (languages not disabled in the settings) the detector picks the right one.
-    fn try_auto(&mut self) {
+    /// `rolled` are characters typed after the Space went down but before it was released.
+    fn try_auto(&mut self, rolled: Vec<char>) {
         if self.cycle.is_some() {
+            self.fold_rolled(rolled);
             return; // the user already converted this word by hand
         }
         let cur = os::current_layout();
-        let Some(cl) = os::layout_lang(cur) else { return };
+        let Some(cl) = os::layout_lang(cur) else {
+            self.fold_rolled(rolled);
+            return;
+        };
         if self.disabled_langs.contains(&cl) {
+            self.fold_rolled(rolled);
             return;
         }
         let mut cands: Vec<(LayoutId, Lang)> = vec![];
@@ -436,24 +496,58 @@ impl Engine {
             }
         }
         if cands.is_empty() {
+            self.fold_rolled(rolled);
             return;
         }
         let w: String = self.word.iter().collect();
-        if let Some(to) = self.det.pick_target(&w, (cur, cl), &cands, |t, f, to| os::convert(t, f, to)) {
-            self.apply(w, cur, to, SoundEvent::Auto);
+        match self.det.pick_target(&w, (cur, cl), &cands, |t, f, to| os::convert(t, f, to)) {
+            Some(to) => self.apply(w, cur, to, SoundEvent::Auto, rolled),
+            None => self.fold_rolled(rolled),
         }
     }
 
+    /// No automatic correction replaces the pending word: the rolled characters are just the
+    /// current word being typed.
+    fn fold_rolled(&mut self, rolled: Vec<char>) {
+        if rolled.is_empty() {
+            return;
+        }
+        let text: String = rolled.into_iter().collect();
+        self.set_current_word(&text);
+        self.cycle = None;
+    }
+
+    fn set_current_word(&mut self, text: &str) {
+        let (word, tail) = split_word_tail(text);
+        self.word = word;
+        self.tail = tail;
+    }
+
     /// Replace the word with `origin_text` as if it had been typed in layout `target`.
-    fn apply(&mut self, origin_text: String, origin: LayoutId, target: LayoutId, snd: SoundEvent) {
+    /// `rolled` are characters typed after the trailing Space went down (fast typing rollover);
+    /// they are erased and retyped together with the word.
+    fn apply(&mut self, origin_text: String, origin: LayoutId, target: LayoutId, snd: SoundEvent, rolled: Vec<char>) {
         let text = os::convert(&origin_text, origin, target);
-        let erase = self.word.len() + self.tail.chars().count();
-        let out = format!("{text}{}", self.tail);
-        self.word = text.chars().collect();
-        self.cycle = Some(Cycle { origin_text, origin, shown: target });
+        let rolled_text: String = rolled.iter().collect();
+        let rolled_out = if self.switch_layout { os::convert(&rolled_text, origin, target) } else { rolled_text };
+        let erase = self.word.len() + self.tail.chars().count() + rolled.len();
+        let out = format!("{text}{}{}", self.tail, rolled_out);
+        if rolled.is_empty() {
+            self.word = text.chars().collect();
+            self.cycle = Some(Cycle { origin_text, origin, shown: target });
+        } else {
+            // The next word is already in progress on screen: after the replacement it is the
+            // current word, already in the layout selected for the correction.
+            self.set_current_word(&rolled_out);
+            self.cycle = None;
+        }
 
         let sounds = self.sounds.clone();
         let to = if self.switch_layout { Some(target) } else { None };
+        // Ask the Linux input loop to capture the physical keyboard(s) before the worker sends
+        // anything; events typed during the replacement are replayed afterwards in order.
+        #[cfg(target_os = "linux")]
+        os::prepare_input_capture();
         run_busy(&self.busy, move || {
             os::replace_typed(erase, &out, to)?;
             sounds.play(snd);
@@ -493,6 +587,13 @@ impl Engine {
 
     /// convert_word: the next layout in the cycle for the last word.
     fn cycle_word(&mut self) {
+        // If fast typing already started the next word before Space was released, that is the
+        // current word now.
+        if !self.auto_rolled.is_empty() {
+            let rolled = std::mem::take(&mut self.auto_rolled);
+            self.fold_rolled(rolled);
+        }
+        self.auto_pending = false;
         let (origin_text, origin, shown) = match &self.cycle {
             Some(c) => (c.origin_text.clone(), c.origin, c.shown),
             None => {
@@ -504,7 +605,7 @@ impl Engine {
         if target == shown {
             return; // only one layout is installed
         }
-        self.apply(origin_text, origin, target, SoundEvent::Manual);
+        self.apply(origin_text, origin, target, SoundEvent::Manual, Vec::new());
     }
 
     /// convert_selection: the next layout in the cycle for the selected text.
@@ -567,6 +668,16 @@ mod tests {
         let s = parse_disabled(&cfg);
         assert!(s.contains(&Lang(0x07)));
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn split_word_tail_handles_rollover_text() {
+        assert_eq!(split_word_tail("ghbdtn "), ("ghbdtn".chars().collect(), " ".into()));
+        assert_eq!(split_word_tail("ghbdtn w"), ("w".chars().collect(), String::new()));
+        assert_eq!(split_word_tail("ghbdtn wo "), ("wo".chars().collect(), " ".into()));
+        assert_eq!(split_word_tail("ghbdtn a b "), ("b".chars().collect(), " ".into()));
+        assert_eq!(split_word_tail("   "), (vec![], "   ".into()));
+        assert_eq!(split_word_tail(""), (vec![], String::new()));
     }
 
     #[test]
